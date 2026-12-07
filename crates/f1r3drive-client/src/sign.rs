@@ -45,6 +45,15 @@ type Blake2b256 = Blake2b<U32>;
 /// in `crypto/src/rust/signatures/secp256k1.rs`.
 const SIG_ALGORITHM_SECP256K1: &str = "secp256k1";
 
+/// Encode a non-negative phlo price as the 32-byte big-endian wire form
+/// expected by `TokenAmount::from_wire` (`shared/token_amount.rs`).
+fn phlo_price_to_bytes(phlo_price: i64) -> bytes::Bytes {
+    let n = phlo_price.max(0) as u64;
+    let mut buf = [0u8; 32];
+    buf[24..].copy_from_slice(&n.to_be_bytes());
+    bytes::Bytes::copy_from_slice(&buf)
+}
+
 /// Default phlo price for FUSE-submitted deploys. Standalone-dev shards
 /// configure `min-phlo-price = 1`; the deploy's `phlo_price` has to meet
 /// or exceed that at admission. Keeping it at the floor so the daemon
@@ -104,7 +113,7 @@ impl DeployToSign {
         DeployDataProto {
             term: self.term.clone(),
             timestamp: self.timestamp_millis,
-            phlo_price: self.phlo_price,
+            phlo_price: phlo_price_to_bytes(self.phlo_price),
             phlo_limit: self.phlo_limit,
             valid_after_block_number: self.valid_after_block_number,
             shard_id: self.shard_id.clone(),
@@ -143,7 +152,7 @@ impl DeployToSign {
             // Data fields echoing `signing_proto`.
             term: self.term.clone(),
             timestamp: self.timestamp_millis,
-            phlo_price: self.phlo_price,
+            phlo_price: phlo_price_to_bytes(self.phlo_price),
             phlo_limit: self.phlo_limit,
             valid_after_block_number: self.valid_after_block_number,
             shard_id: self.shard_id.clone(),
@@ -177,7 +186,7 @@ mod tests {
         // DeployData payload survives.
         assert_eq!(signed.term, "Nil");
         assert_eq!(signed.shard_id, "root");
-        assert_eq!(signed.phlo_price, DEFAULT_PHLO_PRICE);
+        assert_eq!(signed.phlo_price, phlo_price_to_bytes(DEFAULT_PHLO_PRICE));
         assert_eq!(signed.phlo_limit, DEFAULT_PHLO_LIMIT);
     }
 

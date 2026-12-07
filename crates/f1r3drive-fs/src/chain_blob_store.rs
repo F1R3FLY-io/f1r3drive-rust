@@ -222,6 +222,11 @@ impl BlobStore for ChainBlobStore {
                     .collect();
                 Ok(filter_channels_by_prefix(&names, prefix))
             }
+            // `entries` → stream → chunk returns `[false, "EOS", ...]` when
+            // the stream is exhausted. An empty bundle dir hits this on the
+            // first chunk; treat as a successful empty listing rather than
+            // propagating as a backend error.
+            FsReply::Err(e) if e.code == "EOS" => Ok(Vec::new()),
             FsReply::Err(e) => Err(BlobError::Backend(format!("{}: {}", e.code, e.message))),
         }
     }

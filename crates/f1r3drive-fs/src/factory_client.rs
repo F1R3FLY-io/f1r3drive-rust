@@ -249,35 +249,79 @@ impl FactoryClient {
                 .await
                 .map_err(FactoryError::Client)?;
 
-            let block_hash = if manual_propose {
-                return Err(FactoryError::NoBlockHash);
+            let block_hash_opt: Option<String> = if manual_propose {
+                None
             } else {
                 match guard.propose(false).await {
                     Ok(ack) => extract_block_hash(&ack.message),
                     Err(e) => {
                         let msg = format!("{e}");
-                        if msg.contains("No new deploys") {
+                        // "No new deploys" means standalone auto-propose
+                        // already consumed the deploy (or the proposer
+                        // queue swallowed it); the reply will land under
+                        // the latest-finalized query instead.
+                        // "Propose started (seqNum N)" (newer dev HEAD)
+                        // returns no hash either — same handling.
+                        if msg.contains("No new deploys") || msg.contains("Propose started") {
                             None
                         } else {
                             return Err(FactoryError::Client(e));
                         }
                     }
                 }
-            }
-            .ok_or(FactoryError::NoBlockHash)?;
+            };
 
-            let pars = guard
-                .get_data_at_name(
-                    NodeClient::string_channel_name(&channel),
-                    &block_hash,
-                    false,
-                )
-                .await
-                .map_err(FactoryError::Client)?;
+            // Poll the reply channel. When we have a block hash from
+            // propose, use it; otherwise poll the LFB hash on each
+            // attempt to pick up blocks created by standalone
+            // auto-propose. Each `get_data_at_name` now requires a
+            // concrete block hash — the old "empty = latest finalized"
+            // routing was dropped on the dev HEAD.
+            const POLL_ATTEMPTS: usize = 40;
+            const POLL_DELAY: std::time::Duration = std::time::Duration::from_millis(500);
+            let mut pars = Vec::new();
+            for attempt in 0..POLL_ATTEMPTS {
+                let block_hash = match block_hash_opt.as_deref() {
+                    Some(h) => h.to_string(),
+                    None => match guard.last_finalized_block_hash().await {
+                        Ok(h) => h,
+                        Err(e) => {
+                            if attempt + 1 == POLL_ATTEMPTS {
+                                return Err(FactoryError::Client(e));
+                            }
+                            tokio::time::sleep(POLL_DELAY).await;
+                            continue;
+                        }
+                    },
+                };
+                let result = guard
+                    .get_data_at_name(
+                        NodeClient::string_channel_name(&channel),
+                        &block_hash,
+                        false,
+                    )
+                    .await;
+                match result {
+                    Ok(p) if !p.is_empty() => {
+                        pars = p;
+                        break;
+                    }
+                    Ok(_) => {}
+                    Err(e) if block_hash_opt.is_none() => {
+                        if attempt + 1 == POLL_ATTEMPTS {
+                            return Err(FactoryError::Client(e));
+                        }
+                    }
+                    Err(e) => return Err(FactoryError::Client(e)),
+                }
+                if attempt + 1 < POLL_ATTEMPTS {
+                    tokio::time::sleep(POLL_DELAY).await;
+                }
+            }
             if pars.is_empty() {
                 warn!(
                     channel,
-                    "reply channel empty — deploy may have failed server-side"
+                    "reply channel empty after poll — deploy may have failed server-side"
                 );
                 return Err(FactoryError::EmptyReply);
             }
