@@ -5,12 +5,14 @@
 use f1r3drive_proto::casper::v1::deploy_service_client::DeployServiceClient;
 use f1r3drive_proto::casper::v1::propose_service_client::ProposeServiceClient;
 use f1r3drive_proto::casper::v1::{
-    deploy_response, exploratory_deploy_response, is_finalized_response, propose_response,
-    rho_data_response, status_response, DeployResponse, ExploratoryDeployResponse,
-    IsFinalizedResponse, ProposeResponse, RhoDataResponse, StatusResponse,
+    deploy_response, exploratory_deploy_response, is_finalized_response,
+    last_finalized_block_response, propose_response, rho_data_response, status_response,
+    DeployResponse, ExploratoryDeployResponse, IsFinalizedResponse, LastFinalizedBlockResponse,
+    ProposeResponse, RhoDataResponse, StatusResponse,
 };
 use f1r3drive_proto::casper::{
-    DataAtNameByBlockQuery, DeployDataProto, ExploratoryDeployQuery, IsFinalizedQuery, ProposeQuery,
+    DataAtNameByBlockQuery, DeployDataProto, ExploratoryDeployQuery, IsFinalizedQuery,
+    LastFinalizedBlockQuery, ProposeQuery,
 };
 use f1r3drive_proto::rhoapi::expr::ExprInstance;
 use f1r3drive_proto::rhoapi::{Expr, Par};
@@ -144,6 +146,20 @@ impl NodeClient {
         unwrap_propose_response(resp)
     }
 
+    /// Return the hex-encoded hash of the latest finalized block.
+    /// Dev-HEAD `get_data_at_name` requires a concrete hash; callers
+    /// that used to pass `""` for "latest finalized" now derive the
+    /// hash via this call first. Routes via the observer when
+    /// configured (same read-only semantics as `is_finalized`).
+    pub async fn last_finalized_block_hash(&mut self) -> Result<String, ClientError> {
+        let query = LastFinalizedBlockQuery {};
+        let resp = match self.observer.as_mut() {
+            Some(obs) => obs.last_finalized_block(query).await?,
+            None => self.deploy.last_finalized_block(query).await?,
+        };
+        unwrap_last_finalized_block_response(resp.into_inner())
+    }
+
     /// Check whether a block hash is in the finalized tip set. Routes
     /// via the observer when configured — `is_finalized` is a read
     /// against the finalized block index and observers can serve it.
@@ -256,6 +272,9 @@ fn unwrap_exploratory_response(
             cost,
         }),
         Some(exploratory_deploy_response::Message::Error(e)) => Err(service_err(e.messages)),
+        Some(exploratory_deploy_response::Message::Pruned(_)) => Err(ClientError::ServiceError(
+            "block was pruned before the exploratory deploy could read it".into(),
+        )),
         None => Err(ClientError::ServiceError(
             "empty ExploratoryDeployResponse".into(),
         )),
@@ -267,6 +286,21 @@ fn unwrap_propose_response(resp: ProposeResponse) -> Result<ProposeAck, ClientEr
         Some(propose_response::Message::Result(s)) => Ok(ProposeAck { message: s }),
         Some(propose_response::Message::Error(e)) => Err(service_err(e.messages)),
         None => Err(ClientError::ServiceError("empty ProposeResponse".into())),
+    }
+}
+
+fn unwrap_last_finalized_block_response(
+    resp: LastFinalizedBlockResponse,
+) -> Result<String, ClientError> {
+    match resp.message {
+        Some(last_finalized_block_response::Message::BlockInfo(info)) => info
+            .block_info
+            .map(|b| b.block_hash)
+            .ok_or_else(|| ClientError::ServiceError("LFB response missing block_info".into())),
+        Some(last_finalized_block_response::Message::Error(e)) => Err(service_err(e.messages)),
+        None => Err(ClientError::ServiceError(
+            "empty LastFinalizedBlockResponse".into(),
+        )),
     }
 }
 
@@ -284,6 +318,9 @@ fn unwrap_rho_data_response(resp: RhoDataResponse) -> Result<Vec<Par>, ClientErr
     match resp.message {
         Some(rho_data_response::Message::Payload(p)) => Ok(p.par),
         Some(rho_data_response::Message::Error(e)) => Err(service_err(e.messages)),
+        Some(rho_data_response::Message::Pruned(_)) => Err(ClientError::ServiceError(
+            "block was pruned before the rho-data query could read it".into(),
+        )),
         None => Err(ClientError::ServiceError("empty RhoDataResponse".into())),
     }
 }
