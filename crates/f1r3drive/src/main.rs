@@ -40,6 +40,28 @@ use f1r3drive_fs::{
 use f1r3drive_identity::Identity;
 use f1r3drive_wallet::{BalanceCache, RevAddress, WalletRegistry, DEFAULT_TTL};
 
+/// Parse a duration suffix string like `"5s"`, `"250ms"`, `"2m"`.
+/// Covers the units we actually use on CLI flags; replaces the
+/// unmaintained `humantime` crate (RUSTSEC-2026-0542).
+fn parse_duration(s: &str) -> Result<Duration, String> {
+    let s = s.trim();
+    let split = s
+        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .ok_or_else(|| format!("duration {s:?}: missing unit suffix"))?;
+    let (num_str, unit) = s.split_at(split);
+    let n: u64 = num_str
+        .parse()
+        .map_err(|e| format!("duration {s:?}: bad number {num_str:?}: {e}"))?;
+    let ms: u64 = match unit {
+        "ms" => n,
+        "s" => n * 1_000,
+        "m" => n * 60_000,
+        "h" => n * 3_600_000,
+        other => return Err(format!("duration {s:?}: unknown unit {other:?}")),
+    };
+    Ok(Duration::from_millis(ms))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum MountMode {
     /// Oracular bundle mount. `--mount-source` selects which bundle entry.
@@ -140,7 +162,7 @@ struct Args {
 
     /// (`--mount-mode=wallets` only) Balance-cache TTL. Lower values
     /// mean a `.tokens/` readdir re-queries the chain sooner.
-    #[arg(long, value_parser = humantime::parse_duration, default_value = "5s")]
+    #[arg(long, value_parser = parse_duration, default_value = "5s")]
     balance_ttl: Duration,
 
     /// (`--mount-mode=wallets` only) Loopback TCP port the Finder
@@ -208,11 +230,11 @@ struct Args {
     read_only: bool,
 
     /// Attribute cache TTL exposed to the kernel (currently informational).
-    #[arg(long, value_parser = humantime::parse_duration, default_value = "1s")]
+    #[arg(long, value_parser = parse_duration, default_value = "1s")]
     attr_timeout: Duration,
 
     /// Entry (lookup) cache TTL exposed to the kernel (currently informational).
-    #[arg(long, value_parser = humantime::parse_duration, default_value = "1s")]
+    #[arg(long, value_parser = parse_duration, default_value = "1s")]
     entry_timeout: Duration,
 
     /// Finder volume name (macOS only; ignored on Linux).
