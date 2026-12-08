@@ -148,24 +148,18 @@ impl SnippetBuilder {
         })
     }
 
-    /// `Dir.entries()` — list a directory's children. On dev the method
-    /// returns a Stream iterator cap `[true, stream]`; we materialize up
-    /// to `MAX_CHUNK_ITEMS` (65_536) entries into a flat list via
-    /// `stream.chunk(n)` so the client sees `[true, [{stat1}, ...]]`
-    /// unchanged from the pre-stream shape. Reply:
-    /// `[true, [{stat records}, ...]]` or `[false, code, msg]`.
+    /// `Dir.sortedEntries()` — list a bundle directory's children.
+    /// Backed by the non-streaming `fs_entries` native, which sorts
+    /// names before materializing — the Consensus-safe listing path
+    /// (f1r3node-rust issue #1294 / PR #1295). Works on both Oracular
+    /// and Consensus caps; the older streaming `Dir.entries()` path
+    /// is Phase-2-banned on Consensus and we don't need its laziness.
+    /// Reply: `[true, [{stat records}, ...]]` or `[false, code, msg]`.
     pub fn dir_entries(&self, dir_name: &str) -> Snippet {
         self.dir_method(dir_name, "r", |dir| {
             format!(
-                "for (@entriesReply <- @{dir}!?(\"entries\")) {{\n            \
-                 match entriesReply {{\n              \
-                 [true, stream] => {{\n                \
-                 for (@chunkReply <- @stream!?(\"chunk\", 65536)) {{\n                  \
-                 return!(chunkReply)\n                \
-                 }}\n              \
-                 }}\n              \
-                 _ => return!(entriesReply)\n            \
-                 }}\n          \
+                "for (@reply <- @{dir}!?(\"sortedEntries\")) {{\n            \
+                 return!(reply)\n          \
                  }}\n",
             )
         })
