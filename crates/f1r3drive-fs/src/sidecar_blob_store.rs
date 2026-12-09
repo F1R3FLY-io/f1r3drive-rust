@@ -245,6 +245,13 @@ impl BlobStore for SidecarBlobStore {
     fn delete(&self, prefix: &str, channel_name: &str) -> BlobResult<()> {
         self.inner.delete(prefix, channel_name)
     }
+
+    fn known_prefixes(&self) -> BlobResult<Vec<String>> {
+        // No HTTP endpoint for this yet — the sidecar's `/list` is
+        // scoped to a specific prefix. Fall through to the chain
+        // backend, same as every other inner-only method.
+        self.inner.known_prefixes()
+    }
 }
 
 #[cfg(test)]
