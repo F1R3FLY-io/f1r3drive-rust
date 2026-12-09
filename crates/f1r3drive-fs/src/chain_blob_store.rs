@@ -36,10 +36,36 @@ use f1r3drive_rho::{
 use crate::blob_store::{compose_channel, validate_prefix, BlobError, BlobResult, BlobStore};
 use crate::extension_fs::PUBKEY_HEX_LEN;
 
-/// Server-side read cap (`MAX_READ_BYTES` in f1r3node-rust's io
-/// layer). We request this much on every `get`; anything larger would
-/// need chunking (future slice).
-const MAX_READ_BYTES: u64 = 64 * 1024 * 1024;
+/// Max raw payload bytes per on-chain round trip, in either
+/// direction. Two caps constrain the choice:
+///
+/// 1. **gRPC inbound decoder** (tonic default 4 MiB; we raised the
+///    client cap to 16 MiB in `NodeClient`). Writes encode bytes as
+///    a Rholang `ByteArray` literal (~2× hex expansion + wrapper);
+///    reads return a protobuf `Par` carrying the raw bytes
+///    (~1× + framing).
+/// 2. **Per-deploy phlo budget**. Each byte in the Rholang-term
+///    literal consumes phlo at parse time. The server caps per-
+///    deploy phlo at 20 M (`WRITE_PHLO_LIMIT`); ≥ 1 MiB chunks
+///    still exhaust mid-execution with "Computation ran out of
+///    phlogistons."
+///
+/// 256 KiB is empirically the largest chunk that executes inside
+/// the server's 20 M-phlo per-deploy cap: Rholang parse cost + the
+/// write-stream `next` dispatch burns phlo roughly proportionally to
+/// term size, and ≥ 1 MiB chunks exhaust mid-execution with
+/// "Computation ran out of phlogistons." A 10 MiB blob needs ~40
+/// round-trips; on a standalone shard with auto-propose at
+/// ~0.2 s/block, that's ~8 s end-to-end per 10 MiB.
+const CHUNK_BYTES: usize = 256 * 1024;
+
+/// Phlo limit for `dir_write_file_at` / `dir_create_file` /
+/// `dir_remove_file` deploys. The stock `DEFAULT_PHLO_LIMIT = 10 M`
+/// exhausts mid-execution when the Rholang term carries a multi-MiB
+/// `ByteArray` literal. The server caps per-deploy phlo at 20 M
+/// (rejects anything higher with `ServiceError("Phlo limit … is
+/// greater than maximum limit 20000000.")`), so we max it out.
+const WRITE_PHLO_LIMIT: i64 = 20_000_000;
 
 /// Fs-agent-backed [`BlobStore`].
 pub struct ChainBlobStore {
@@ -116,6 +142,7 @@ impl ChainBlobStore {
         let outcome = self.runtime.block_on(async move {
             let mut guard = client.lock().await;
             let mut to_sign = DeployToSign::new_now(term, shard_id);
+            to_sign.phlo_limit = WRITE_PHLO_LIMIT;
             match guard.status().await {
                 Ok(s) => to_sign.valid_after_block_number = s.last_finalized_block_number.max(0),
                 Err(e) if e.is_unimplemented() => {
@@ -150,28 +177,49 @@ impl BlobStore for ChainBlobStore {
         let rel = compose_channel(prefix, channel_name);
         // `w+` mode on the Fs agent is POSIX truncate-or-create, so
         // dir_create_file idempotently resets the file to zero length.
-        // Then write-at-0 lays down the new payload.
         self.run_mutating(self.builder.dir_create_file(&self.bundle_dir, &rel))?;
-        self.run_mutating(
-            self.builder
-                .dir_write_file_at(&self.bundle_dir, &rel, 0, bytes),
-        )
+        // Chunked write so a large envelope stays under the gRPC
+        // `max_decoding_message_size` (16 MiB default on tonic's
+        // inbound channel). Each chunk is its own `dir_write_file_at`
+        // deploy at the right offset; the Fs agent's file is append-
+        // extended across them. An empty payload leaves the create-
+        // truncated zero-byte file in place — no write issued.
+        let mut offset: u64 = 0;
+        for chunk in bytes.chunks(CHUNK_BYTES) {
+            if let Err(e) = self.run_mutating(self.builder.dir_write_file_at(
+                &self.bundle_dir,
+                &rel,
+                offset,
+                chunk,
+            )) {
+                // Partial write — the file is already created and
+                // may carry truncated content. Remove it so a
+                // subsequent readdir doesn't surface a half-blob
+                // that `try_decrypt` will spam-fail-to-unwrap.
+                // Idempotent: dir_remove_file is a no-op if the
+                // file was never actually written on the server side.
+                let _ = self.run_mutating(self.builder.dir_remove_file(&self.bundle_dir, &rel));
+                return Err(e);
+            }
+            offset += chunk.len() as u64;
+        }
+        Ok(())
     }
 
     fn get(&self, prefix: &str, channel_name: &str) -> BlobResult<Option<Vec<u8>>> {
         validate_prefix(prefix)?;
         let rel = compose_channel(prefix, channel_name);
-        // Chunked read: the server caps each `dir_read_file_at` call
-        // at `MAX_READ_BYTES = 64 MiB`. For larger blobs we loop,
-        // appending each chunk, until a short read tells us we hit
-        // the end. The first chunk also carries the NotFound signal
-        // if the entry doesn't exist.
+        // Chunked read. Each call requests `CHUNK_BYTES` from the
+        // current offset; the server returns up to that much and we
+        // append until a short read signals EOF. The chunk size is
+        // the same as the write side for the same reason: the gRPC
+        // response Par has to fit under tonic's 16 MiB inbound cap.
         let mut out: Vec<u8> = Vec::new();
         loop {
             let offset = out.len() as u64;
             let snippet =
                 self.builder
-                    .dir_read_file_at(&self.bundle_dir, &rel, offset, MAX_READ_BYTES);
+                    .dir_read_file_at(&self.bundle_dir, &rel, offset, CHUNK_BYTES as u64);
             match self.run_readonly(snippet)? {
                 FsReply::Ok { payload } => {
                     let bytes = payload
@@ -179,12 +227,12 @@ impl BlobStore for ChainBlobStore {
                         .and_then(par_as_bytes)
                         .unwrap_or(&[])
                         .to_vec();
-                    let n = bytes.len() as u64;
+                    let n = bytes.len();
                     out.extend_from_slice(&bytes);
-                    if n < MAX_READ_BYTES {
+                    if n < CHUNK_BYTES {
                         // Short read = EOF. For files whose length is
-                        // an exact multiple of MAX_READ_BYTES, one
-                        // extra zero-byte call lands here with n == 0.
+                        // an exact multiple of CHUNK_BYTES, one extra
+                        // zero-byte call lands here with n == 0.
                         break;
                     }
                 }
