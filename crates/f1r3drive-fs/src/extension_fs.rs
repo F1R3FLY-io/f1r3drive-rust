@@ -439,8 +439,8 @@ impl ExtensionFs {
         if let Some(l) = self.listings.get(listing_id) {
             return Some(l);
         }
-        for prefix in &self.tracked {
-            if let Some(l) = self.fetch_peer_manifest(prefix).get(listing_id).cloned() {
+        for prefix in self.known_peers() {
+            if let Some(l) = self.fetch_peer_manifest(&prefix).get(listing_id).cloned() {
                 return Some(l);
             }
         }
@@ -466,9 +466,32 @@ impl ExtensionFs {
     /// so Bob's `getattr`/`readdir` on Alice's listing works, not
     /// just the top-level root readdir.
     fn peer_knows_listing(&self, listing_id: &str) -> bool {
-        self.tracked
+        self.known_peers()
             .iter()
             .any(|p| self.fetch_peer_manifest(p).contains_key(listing_id))
+    }
+
+    /// Union of CLI-primed `--track-pubkey` entries and every other
+    /// pubkey the chain blob store reports under the `root` bundle.
+    /// This is the set of foreign folders that `readdir /` should
+    /// surface and that `resolve_listing` / `peer_knows_listing` /
+    /// `purchase_via_factory` should consult for cross-daemon
+    /// manifest lookups. The daemon's own pubkey is excluded.
+    /// See `docs/designs/user-discovery.md`.
+    fn known_peers(&self) -> Vec<String> {
+        let mut peers: Vec<String> = self.tracked.clone();
+        match self.blobs.known_prefixes() {
+            Ok(discovered) => {
+                let me = self.own_pubkey();
+                peers.extend(discovered.into_iter().filter(|p| p != me));
+            }
+            Err(e) => {
+                warn!(err = ?e, "auto-discover of peer prefixes failed; falling back to --track-pubkey set");
+            }
+        }
+        peers.sort();
+        peers.dedup();
+        peers
     }
 
     /// Fetch + decode a peer's manifest. Returns an empty map if
@@ -674,7 +697,7 @@ impl ExtensionFs {
         // needs the same fallback or buyers can see a listing they
         // can't actually act on.
         let listing = self.listings.get(&listing_id).or_else(|| {
-            self.tracked
+            self.known_peers()
                 .iter()
                 .find_map(|p| self.fetch_peer_manifest(p).get(&listing_id).cloned())
         });
@@ -870,14 +893,23 @@ impl ExtensionFs {
         pubkey_hex_lower == self.own_pubkey()
     }
 
-    /// Does `pubkey_hex_lower` name a folder the daemon is tracking?
-    /// Includes the daemon's own identity.
+    /// Does `pubkey_hex_lower` name a folder the daemon should
+    /// surface? Includes the daemon's own identity, each
+    /// CLI-primed `--track-pubkey` peer, and every pubkey that
+    /// auto-discovery finds via `BlobStore::known_prefixes`.
     fn is_known(&self, pubkey_hex_lower: &str) -> bool {
-        self.is_own(pubkey_hex_lower)
+        if self.is_own(pubkey_hex_lower)
             || self
                 .tracked
                 .binary_search(&pubkey_hex_lower.to_string())
                 .is_ok()
+        {
+            return true;
+        }
+        match self.blobs.known_prefixes() {
+            Ok(prefixes) => prefixes.iter().any(|p| p == pubkey_hex_lower),
+            Err(_) => false,
+        }
     }
 
     fn attr_dir(&self) -> FtFileAttr {
@@ -1287,9 +1319,13 @@ impl Filesystem for ExtensionFs {
         trace!(?path, "readdir");
         match ExtPath::parse(path, self) {
             Some(ExtPath::Root) => {
-                // Daemon's own pubkey folder + every tracked foreign
-                // folder + own listings + listings from each
-                // tracked peer's on-chain manifest. Dedup by name so
+                // Daemon's own pubkey folder + every known foreign
+                // folder + own listings + listings from each foreign
+                // folder's on-chain manifest. "Known foreign" = union
+                // of CLI-primed `--track-pubkey` entries and every
+                // other pubkey the chain store reports under the
+                // `root` bundle (auto-discovery — see
+                // `docs/designs/user-discovery.md`). Dedup by name so
                 // a peer re-publishing the same id doesn't produce
                 // two Finder entries.
                 let mut entries: Vec<FtDirEntry> = Vec::new();
@@ -1297,13 +1333,14 @@ impl Filesystem for ExtensionFs {
                     self.own_pubkey().to_string(),
                     FileKind::Directory,
                 ));
-                for other in &self.tracked {
+                let peers = self.known_peers();
+                for other in &peers {
                     entries.push(FtDirEntry::new(other.clone(), FileKind::Directory));
                 }
                 for id in self.listings.ids() {
                     entries.push(FtDirEntry::new(id, FileKind::Directory));
                 }
-                for other in &self.tracked {
+                for other in &peers {
                     let manifest = self.fetch_peer_manifest(other);
                     for id in manifest.keys() {
                         entries.push(FtDirEntry::new(id.clone(), FileKind::Directory));
@@ -2679,9 +2716,13 @@ mod tests {
     }
 
     #[test]
-    fn untracked_peer_listings_hidden() {
-        // Same two-daemon shape, but Bob does NOT track Alice.
-        // Alice's listings must not leak into Bob's readdir /.
+    fn untracked_peer_auto_discovered_via_known_prefixes() {
+        // Same two-daemon shape, but Bob does NOT `--track-pubkey`
+        // Alice. The daemon should still surface Alice's pubkey
+        // folder (and her listings) at Bob's root because Alice has
+        // published blobs under her prefix in the shared BlobStore —
+        // `known_peers()` picks her up via `BlobStore::known_prefixes`.
+        // See `docs/designs/user-discovery.md`.
         let state_a = tempfile::tempdir().unwrap();
         let state_b = tempfile::tempdir().unwrap();
         let id_a = Arc::new(Identity::load_or_create(state_a.path()).unwrap());
@@ -2708,6 +2749,7 @@ mod tests {
         );
 
         let own_a = id_a.pubkey_hex().to_string();
+        let own_b = id_b.pubkey_hex().to_string();
         let p = format!("/{own_a}/{PAID_TRANSFER_DIR}/1REV-untracked.txt");
         let path = Path::new(&p);
         let fh = fs_alice.create(path, 0o644, 0).unwrap();
@@ -2715,16 +2757,37 @@ mod tests {
         fs_alice.release(path, fh).unwrap();
         let id = fs_alice.listings.ids().into_iter().next().unwrap();
 
-        // Bob's readdir doesn't see Alice's listing (she isn't tracked).
+        // Bob's readdir auto-discovers Alice's pubkey folder + her
+        // listing via `known_prefixes` even without `--track-pubkey`.
         let entries = fs_bob.readdir(Path::new("/")).unwrap();
         let names: Vec<String> = entries.iter().map(|e| e.name.clone()).collect();
-        assert!(!names.contains(&id));
+        assert!(
+            names.contains(&own_a),
+            "auto-discover should surface Alice's pubkey folder"
+        );
+        assert!(
+            names.contains(&id),
+            "auto-discover should surface Alice's listing UUID"
+        );
+        assert!(
+            names.contains(&own_b),
+            "Bob's own pubkey folder still present"
+        );
 
-        // And getattr on the (untracked) listing is NotFound.
-        assert!(matches!(
-            fs_bob.getattr(Path::new(&format!("/{id}"))),
-            Err(FtFsError::NotFound),
-        ));
+        // Privacy invariant: Bob can see Alice's folder exists at
+        // root, but listing her folder's contents returns empty
+        // (filenames + sizes stay encrypted; only the owner can
+        // enumerate). See ADR-0002 §Decision drivers.
+        let alice_contents = fs_bob.readdir(Path::new(&format!("/{own_a}"))).unwrap();
+        assert!(
+            alice_contents.is_empty(),
+            "non-owner readdir of foreign folder must return empty"
+        );
+
+        // And getattr on the auto-discovered listing resolves (dir,
+        // same resolution path the explicit-tracking test exercises).
+        let attr = fs_bob.getattr(Path::new(&format!("/{id}"))).unwrap();
+        assert_eq!(attr.kind, FileKind::Directory);
 
         std::mem::forget(state_a);
         std::mem::forget(state_b);

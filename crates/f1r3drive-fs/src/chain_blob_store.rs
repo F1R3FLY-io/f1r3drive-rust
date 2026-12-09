@@ -34,6 +34,7 @@ use f1r3drive_rho::{
 };
 
 use crate::blob_store::{compose_channel, validate_prefix, BlobError, BlobResult, BlobStore};
+use crate::extension_fs::PUBKEY_HEX_LEN;
 
 /// Server-side read cap (`MAX_READ_BYTES` in f1r3node-rust's io
 /// layer). We request this much on every `get`; anything larger would
@@ -241,6 +242,53 @@ impl BlobStore for ChainBlobStore {
         // FSERR_NOT_FOUND, which we don't observe).
         self.run_mutating(self.builder.dir_remove_file(&self.bundle_dir, &rel))
     }
+
+    fn known_prefixes(&self) -> BlobResult<Vec<String>> {
+        // Same `sortedEntries` call `list` uses — the Fs agent returns
+        // every `<prefix>_<channel>` file in the flat bundle dir,
+        // sorted by name. We just dedupe-by-prefix during decode.
+        // Pre-split: works up to the bundle handler's MAX_ENTRIES cap
+        // (65_536); the trie-split path (`docs/designs/user-discovery.md`)
+        // is a follow-up PR when we actually need it.
+        let snippet = self.builder.dir_entries(&self.bundle_dir);
+        match self.run_readonly(snippet)? {
+            FsReply::Ok { payload } => {
+                let rows = payload
+                    .first()
+                    .and_then(par_as_list)
+                    .cloned()
+                    .unwrap_or_default();
+                let mut prefixes: Vec<String> = rows
+                    .iter()
+                    .filter_map(par_as_stat_record)
+                    .filter_map(|rec| rec.name)
+                    .filter_map(extract_prefix)
+                    .collect();
+                prefixes.sort();
+                prefixes.dedup();
+                Ok(prefixes)
+            }
+            FsReply::Err(e) if e.code == "EOS" => Ok(Vec::new()),
+            FsReply::Err(e) => Err(BlobError::Backend(format!("{}: {}", e.code, e.message))),
+        }
+    }
+}
+
+/// Extract the `<prefix>` half of a `<prefix>_<channel>` channel name.
+/// Returns `None` if the name doesn't have the expected shape (so
+/// stray artifacts in the bundle dir don't turn into synthetic users).
+fn extract_prefix(channel_name: String) -> Option<String> {
+    let (prefix, _rest) = channel_name.split_once('_')?;
+    if prefix.len() != PUBKEY_HEX_LEN {
+        return None;
+    }
+    if !prefix
+        .chars()
+        .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+    {
+        return None;
+    }
+    Some(prefix.to_string())
 }
 
 /// Filter a flat list of bundle-dir filenames to the subset owned by

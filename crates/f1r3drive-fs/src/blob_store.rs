@@ -48,6 +48,13 @@ pub trait BlobStore: Send + Sync {
 
     /// Delete a blob. No-op if absent.
     fn delete(&self, prefix: &str, channel_name: &str) -> BlobResult<()>;
+
+    /// Enumerate every distinct pubkey prefix that has at least one
+    /// blob in this store. Used by `ExtensionFs::readdir_root` to
+    /// surface all known-user folders without operator-side
+    /// `--track-pubkey` priming (see `docs/designs/user-discovery.md`).
+    /// Order is implementation-defined; callers should sort for display.
+    fn known_prefixes(&self) -> BlobResult<Vec<String>>;
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -146,6 +153,14 @@ impl BlobStore for InMemoryBlobStore {
             .unwrap()
             .remove(&(prefix.to_string(), channel_name.to_string()));
         Ok(())
+    }
+
+    fn known_prefixes(&self) -> BlobResult<Vec<String>> {
+        let g = self.inner.read().unwrap();
+        let mut out: Vec<String> = g.keys().map(|(p, _)| p.clone()).collect();
+        out.sort();
+        out.dedup();
+        Ok(out)
     }
 }
 
