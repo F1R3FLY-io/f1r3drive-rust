@@ -43,7 +43,7 @@
 
 use std::collections::HashMap;
 use std::path::{Component, Path};
-use std::sync::{atomic::AtomicU64, Arc, Mutex, RwLock};
+use std::sync::{atomic::AtomicU64, Arc, Condvar, Mutex, RwLock};
 use std::time::SystemTime;
 
 use libfuse_t_rs::{
@@ -177,6 +177,14 @@ pub struct ExtensionFs {
     balance_cache: Option<Arc<BalanceCache>>,
     node_client: Option<Arc<tokio::sync::Mutex<NodeClient>>>,
     runtime_handle: Option<tokio::runtime::Handle>,
+    /// Counter + condvar for in-flight background flushes spawned by
+    /// `release`. Tests that assert on post-release chain state (e.g.
+    /// `blobs.list(&own)`, `keystore.len()`) call
+    /// `drain_pending_flushes` to wait for the counter to drop to 0.
+    /// Production code paths don't need to wait — the in-memory
+    /// pending-write buffer serves reads until the chain upload
+    /// lands, so user-visible state is consistent throughout.
+    in_flight_flushes: Arc<(Mutex<usize>, Condvar)>,
 }
 
 /// `(atime, mtime, ctime)` captured on create/open/write/release
@@ -198,6 +206,24 @@ struct PendingWrite {
     /// `create` for the same path overwrites with a fresh (minted =
     /// false) entry so a second drop still works.
     minted: bool,
+    /// Set in `release` when the encrypt step has produced an
+    /// envelope and a background thread is uploading it to chain.
+    /// While present, the entry stays in `pending_writes` so
+    /// `getattr`/`readdir`/`read` continue to see the file during
+    /// the (potentially multi-second) chain flush. The uploader
+    /// thread clears this flag on completion (success or failure);
+    /// the entry itself persists so further edits can target it.
+    /// Blocks the NFS 60 s timeout from ever seeing a release that
+    /// blocks on the full chunked put.
+    flushing: bool,
+    /// True when `bytes` contains content that has not yet been
+    /// sealed by a release. Set by `write` / `truncate` (and by
+    /// `create` for empty-file-on-chain semantics); cleared when
+    /// `release` seals. A trailing release with `dirty = false`
+    /// is a no-op, which matches Finder's drag protocol (release
+    /// → getattr → release → getattr → release) without minting a
+    /// duplicate blob per redundant close.
+    dirty: bool,
 }
 
 impl ExtensionFs {
@@ -268,6 +294,43 @@ impl ExtensionFs {
             balance_cache: None,
             node_client: None,
             runtime_handle: None,
+            in_flight_flushes: Arc::new((Mutex::new(0), Condvar::new())),
+        }
+    }
+
+    /// Block until every background flush spawned by this daemon has
+    /// run its upload + GC to completion. Used by tests that assert
+    /// post-release chain / keystore state; production code doesn't
+    /// need to call this because reads during a flush are served out
+    /// of the in-memory `pending_writes` buffer.
+    pub fn drain_pending_flushes(&self) {
+        let (lock, cvar) = &*self.in_flight_flushes;
+        let mut count = lock.lock().unwrap();
+        while *count > 0 {
+            count = cvar.wait(count).unwrap();
+        }
+    }
+
+    /// Block until any background flush for `name` has completed, so
+    /// subsequent `find_own_channel(name)` reflects the on-chain
+    /// state after the flush. Used by `unlink` / `rename` — ops that
+    /// mutate chain state for a specific file and must observe the
+    /// final channel the prior flush produced.
+    fn wait_for_flush(&self, name: &str) {
+        let (lock, cvar) = &*self.in_flight_flushes;
+        let mut count = lock.lock().unwrap();
+        loop {
+            let still_flushing = self
+                .pending_writes
+                .read()
+                .unwrap()
+                .get(name)
+                .map(|cell| cell.lock().unwrap().flushing)
+                .unwrap_or(false);
+            if !still_flushing {
+                return;
+            }
+            count = cvar.wait(count).unwrap();
         }
     }
 
@@ -869,11 +932,21 @@ impl ExtensionFs {
         }
     }
 
-    /// Encrypt + persist the pending bytes for `filename`. Called on
-    /// release/flush when a write-side fd closes. Returns the
-    /// channel the new blob landed under so the caller can clean up
-    /// an older blob at a different channel (edit-existing path).
-    fn flush_pending(&self, filename: &str, pending: &PendingWrite) -> FtFsResult<String> {
+    // Standalone variants of the GC helpers used by background-flush
+    // threads that only hold Arcs, not `&self`. See
+    // `spawn_background_flush`.
+
+    /// Encrypt the pending bytes into a SELF envelope. Returns
+    /// `(channel, envelope_bytes)` — the caller decides whether to
+    /// upload synchronously or on a background thread. The key is
+    /// stored in the keystore synchronously here, so a crash after
+    /// this returns and before the chain upload completes still
+    /// leaves the key available for a retry.
+    fn seal_pending(
+        &self,
+        filename: &str,
+        pending: &PendingWrite,
+    ) -> FtFsResult<(String, Vec<u8>)> {
         let key = generate_key();
         let fp = self.keystore.store(&key).map_err(|_| FtFsError::Io)?;
         let (envelope, fp2) =
@@ -883,10 +956,69 @@ impl ExtensionFs {
             .cipher_channel
             .clone()
             .unwrap_or_else(|| cipher_channel_for(&envelope.bytes));
+        Ok((channel, envelope.bytes))
+    }
+
+    /// Encrypt + synchronously upload. Still used by the `fsync`
+    /// path, where the caller is explicitly asking for durability
+    /// before the call returns. The `release` path uses
+    /// `seal_pending` + a background upload instead — see
+    /// `spawn_background_flush`.
+    fn flush_pending(&self, filename: &str, pending: &PendingWrite) -> FtFsResult<String> {
+        let (channel, envelope) = self.seal_pending(filename, pending)?;
         self.blobs
-            .put(self.own_pubkey(), &channel, &envelope.bytes)
+            .put(self.own_pubkey(), &channel, &envelope)
             .map_err(blob_to_errno)?;
         Ok(channel)
+    }
+
+    /// Hand a sealed envelope to a background worker thread. The
+    /// caller has already marked the `pending_writes` entry as
+    /// `flushing = true`; this worker drops the entry on success,
+    /// or (on put failure) clears the `flushing` flag so a
+    /// subsequent `release` / `fsync` / overwrite can retry.
+    /// Decouples NFS `release` from the multi-deploy chunked put,
+    /// which used to block the single NFS RPC for up to several
+    /// minutes and trip the client's 60 s timeout.
+    fn spawn_background_flush(
+        &self,
+        name: String,
+        channel: String,
+        envelope: Vec<u8>,
+        old_channel: Option<String>,
+    ) {
+        let blobs = Arc::clone(&self.blobs);
+        let pending_writes = Arc::clone(&self.pending_writes);
+        let keystore = Arc::clone(&self.keystore);
+        let own = self.own_pubkey().to_string();
+        let in_flight = Arc::clone(&self.in_flight_flushes);
+        *in_flight.0.lock().unwrap() += 1;
+        std::thread::spawn(move || {
+            let outcome = blobs.put(&own, &channel, &envelope);
+            {
+                let g = pending_writes.read().unwrap();
+                if let Some(cell) = g.get(&name) {
+                    let mut pw = cell.lock().unwrap();
+                    pw.flushing = false;
+                }
+                drop(g);
+                if outcome.is_ok() {
+                    gc_replaced_blob_direct(
+                        &blobs,
+                        &keystore,
+                        &own,
+                        old_channel.as_deref(),
+                        &channel,
+                    );
+                } else {
+                    warn!(name = %name, "background flush failed; flushing flag cleared, next release will retry");
+                }
+            }
+            let (lock, cvar) = &*in_flight;
+            let mut count = lock.lock().unwrap();
+            *count -= 1;
+            cvar.notify_all();
+        });
     }
 
     fn is_own(&self, pubkey_hex_lower: &str) -> bool {
@@ -1099,6 +1231,73 @@ impl ExtPath {
 fn cipher_channel_for(envelope_bytes: &[u8]) -> String {
     let fp = key_fingerprint(envelope_bytes);
     hex::encode(&fp[..16])
+}
+
+/// Thread-safe mirror of `ExtensionFs::self_key_fingerprint` for use
+/// from the background-flush worker, which holds `Arc<dyn BlobStore>`
+/// rather than `&ExtensionFs`.
+fn self_key_fingerprint_direct(
+    blobs: &dyn BlobStore,
+    own: &str,
+    channel: &str,
+) -> Option<[u8; 32]> {
+    let blob = blobs.get(own, channel).ok()??;
+    if blob.len() < 4 + 32 || &blob[..4] != b"SELF" {
+        return None;
+    }
+    let mut fp = [0u8; 32];
+    fp.copy_from_slice(&blob[4..36]);
+    Some(fp)
+}
+
+/// Thread-safe mirror of `ExtensionFs::gc_orphaned_key`.
+fn gc_orphaned_key_direct(
+    blobs: &dyn BlobStore,
+    keystore: &Keystore,
+    own: &str,
+    fingerprint: &[u8; 32],
+) {
+    let channels = match blobs.list(own) {
+        Ok(c) => c,
+        Err(e) => {
+            warn!(err = ?e, "keystore gc: can't list blobs; skipping");
+            return;
+        }
+    };
+    for ch in channels {
+        if let Some(fp) = self_key_fingerprint_direct(blobs, own, &ch) {
+            if &fp == fingerprint {
+                return;
+            }
+        }
+    }
+    if let Err(e) = keystore.delete(fingerprint) {
+        warn!(err = ?e, "keystore delete failed; orphan key left on disk");
+    }
+}
+
+/// Thread-safe mirror of `ExtensionFs::gc_replaced_blob` for the
+/// background-flush worker. Same semantics; same best-effort failure
+/// posture (orphan blob survives on error, no correctness impact).
+fn gc_replaced_blob_direct(
+    blobs: &Arc<dyn BlobStore>,
+    keystore: &Arc<Keystore>,
+    own: &str,
+    old_channel: Option<&str>,
+    new_channel: &str,
+) {
+    let Some(old) = old_channel else { return };
+    if old == new_channel {
+        return;
+    }
+    let old_fp = self_key_fingerprint_direct(blobs.as_ref(), own, old);
+    if let Err(e) = blobs.delete(own, old) {
+        warn!(err = ?e, old, new = new_channel, "gc of replaced blob failed; orphan left behind");
+        return;
+    }
+    if let Some(fp) = old_fp {
+        gc_orphaned_key_direct(blobs.as_ref(), keystore, own, &fp);
+    }
 }
 
 /// Key used in `pending_writes` for a contract-template drop. The
@@ -1354,7 +1553,13 @@ impl Filesystem for ExtensionFs {
             Some(ExtPath::OwnFolder) => {
                 // The fixed children (`.tokens` + each registered
                 // contract template) plus the user's own encrypted
-                // blobs, decrypted here for display.
+                // blobs, decrypted here for display, plus any
+                // in-flight writes still buffered in `pending_writes`
+                // (either accumulating from a FUSE write or awaiting
+                // the background chain flush kicked off by `release`).
+                // Without the pending-writes merge, a just-copied
+                // file would vanish from Finder between `release`
+                // returning and the background put completing.
                 let mut entries: Vec<FtDirEntry> = Vec::new();
                 entries.push(FtDirEntry::new(TOKENS_DIR, FileKind::Directory));
                 for template in self.registry.names() {
@@ -1362,6 +1567,21 @@ impl Filesystem for ExtensionFs {
                 }
                 for (plaintext_name, _channel) in self.list_own_entries()? {
                     entries.push(FtDirEntry::new(plaintext_name, FileKind::Regular));
+                }
+                // pending_writes keys that aren't contract-template
+                // composites (those have the `/` separator — see
+                // `template_pending_key`) are regular open-for-write
+                // files.
+                let pending_regular: Vec<String> = self
+                    .pending_writes
+                    .read()
+                    .unwrap()
+                    .keys()
+                    .filter(|k| !k.contains('/'))
+                    .cloned()
+                    .collect();
+                for name in pending_regular {
+                    entries.push(FtDirEntry::new(name, FileKind::Regular));
                 }
                 entries.sort_by(|a, b| a.name.cmp(&b.name));
                 entries.dedup_by(|a, b| a.name == b.name);
@@ -1421,7 +1641,35 @@ impl Filesystem for ExtensionFs {
         trace!(?path, "open");
         match ExtPath::parse(path, self) {
             Some(ExtPath::OwnFileEntry(name)) => {
-                // Read-side: pre-fetch + decrypt once so subsequent
+                // In-flight `pending_writes` entry wins over chain.
+                // Covers (a) an open-after-release where the
+                // background chain upload hasn't landed yet, and
+                // (b) a mid-write open on a file still accumulating
+                // bytes. Without this, `cp file /mnt/drive/ && cat
+                // /mnt/drive/file` would race the chain upload and
+                // see NotFound.
+                let pending_bytes = self
+                    .pending_writes
+                    .read()
+                    .unwrap()
+                    .get(&name)
+                    .map(|cell| cell.lock().unwrap().bytes.clone());
+                if let Some(plaintext) = pending_bytes {
+                    let size = plaintext.len() as u64;
+                    self.read_cache
+                        .write()
+                        .unwrap()
+                        .insert(name.clone(), plaintext);
+                    self.size_cache.write().unwrap().insert(name.clone(), size);
+                    let now = SystemTime::now();
+                    let mut tc = self.times_cache.write().unwrap();
+                    let (_, mtime, ctime) = tc.get(&name).cloned().unwrap_or((now, now, now));
+                    tc.insert(name, (now, mtime, ctime));
+                    return Ok(self
+                        .next_fh
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+                }
+                // Cold path: pre-fetch + decrypt once so subsequent
                 // `read(offset, size)` calls are O(1). The envelope
                 // isn't streamable, so we have to materialise the
                 // whole plaintext anyway. `try_decrypt` handles
@@ -1515,24 +1763,62 @@ impl Filesystem for ExtensionFs {
         // so re-opening fetches fresh.
         match ExtPath::parse(path, self) {
             Some(ExtPath::OwnFileEntry(name)) => {
-                // Capture the current blob's channel BEFORE
-                // flushing. flush_pending mints a fresh K and a
-                // fresh channel; the old blob (if any) would
-                // otherwise linger and show up as a duplicate in
-                // readdir. Covers both own SELF edits and recipient
-                // edits of a RECV blob (effectively RECV→SELF
-                // ownership transfer).
+                // Wait for any prior background flush of this same
+                // name to complete so (a) `find_own_channel` observes
+                // the channel the prior flush landed and (b) the
+                // dirty flag reflects edits made since the last seal
+                // (vs. the trailing-release case from Finder's drag
+                // protocol). Blocking here is bounded by the prior
+                // flush's duration — back-to-back releases on the
+                // same file are the user's own serialization.
+                self.wait_for_flush(&name);
+
+                // Capture the current blob's channel BEFORE sealing.
+                // `seal_pending` mints a fresh K and a fresh
+                // channel; the old blob (if any) would otherwise
+                // linger and show up as a duplicate in readdir.
+                // Covers both own SELF edits and recipient edits of
+                // a RECV blob (RECV→SELF ownership transfer).
                 let old_channel = self.find_own_channel(&name).ok();
-                let pending = self.pending_writes.write().unwrap().remove(&name);
-                if let Some(cell) = pending {
-                    let pw = cell.into_inner().unwrap();
-                    let final_size = pw.bytes.len() as u64;
-                    let new_channel = self.flush_pending(&name, &pw)?;
-                    self.gc_replaced_blob(old_channel.as_deref(), &new_channel);
+
+                // Encrypt in-memory (fast), then hand the sealed
+                // envelope to a background thread for the (slow,
+                // chunked) chain put. We keep the `pending_writes`
+                // entry in place with `flushing = true` so
+                // getattr/readdir/read see the file during the
+                // flush — the NFS client never sees a release RPC
+                // that blocks for the full chunked put, which used
+                // to trip its 60 s timeout and tear down the mount.
+                //
+                // Trailing release (dirty=false): Finder emits an
+                // extra release after its post-check getattr. We
+                // skip re-sealing bytes that haven't changed since
+                // the last seal, which would otherwise mint a
+                // duplicate blob under a fresh channel.
+                let seal_outcome = {
+                    let g = self.pending_writes.read().unwrap();
+                    match g.get(&name) {
+                        None => None,
+                        Some(cell) => {
+                            let mut pw = cell.lock().unwrap();
+                            if !pw.dirty {
+                                None
+                            } else {
+                                let (channel, envelope) = self.seal_pending(&name, &pw)?;
+                                let final_size = pw.bytes.len() as u64;
+                                pw.flushing = true;
+                                pw.dirty = false;
+                                Some((channel, envelope, final_size))
+                            }
+                        }
+                    }
+                };
+                if let Some((channel, envelope, final_size)) = seal_outcome {
                     self.size_cache
                         .write()
                         .unwrap()
                         .insert(name.clone(), final_size);
+                    self.spawn_background_flush(name.clone(), channel, envelope, old_channel);
                 }
                 self.read_cache.write().unwrap().remove(&name);
             }
@@ -1616,6 +1902,8 @@ impl Filesystem for ExtensionFs {
                         bytes: Vec::new(),
                         cipher_channel: None,
                         minted: false,
+                        flushing: false,
+                        dirty: true,
                     }),
                 );
                 let now = SystemTime::now();
@@ -1648,6 +1936,8 @@ impl Filesystem for ExtensionFs {
                         bytes: Vec::new(),
                         cipher_channel: None,
                         minted: false,
+                        flushing: false,
+                        dirty: true,
                     }),
                 );
                 Ok(self
@@ -1683,6 +1973,8 @@ impl Filesystem for ExtensionFs {
                             bytes: existing,
                             cipher_channel: None,
                             minted: false,
+                            flushing: false,
+                            dirty: true,
                         }),
                     );
                 }
@@ -1694,6 +1986,7 @@ impl Filesystem for ExtensionFs {
                     pw.bytes.resize(end, 0);
                 }
                 pw.bytes[offset as usize..end].copy_from_slice(data);
+                pw.dirty = true;
                 let new_size = pw.bytes.len() as u64;
                 drop(pw);
                 drop(g);
@@ -1739,10 +2032,13 @@ impl Filesystem for ExtensionFs {
                         bytes: Vec::new(),
                         cipher_channel: None,
                         minted: false,
+                        flushing: false,
+                        dirty: true,
                     })
                 });
                 let pw = cell.get_mut().unwrap();
                 pw.bytes.resize(size as usize, 0);
+                pw.dirty = true;
                 Ok(())
             }
             _ => Err(FtFsError::PermissionDenied),
@@ -1779,6 +2075,12 @@ impl Filesystem for ExtensionFs {
         // the deploy as not-ours.
         match ExtPath::parse(path, self) {
             Some(ExtPath::OwnFileEntry(name)) => {
+                // Wait for any background flush of this name so
+                // `find_own_channel` observes the final channel
+                // produced by the prior release — otherwise
+                // unlink-right-after-release would miss the blob
+                // and leak it on chain.
+                self.wait_for_flush(&name);
                 let channel = self.find_own_channel(&name)?;
                 let fp = self.self_key_fingerprint(&channel);
                 self.blobs
@@ -1883,6 +2185,11 @@ impl Filesystem for ExtensionFs {
         };
         let (dest_pubkey, dest_filename) = parse_pubkey_file_destination(to, &self.registry)?;
 
+        // Wait for any background flush of `from_name` so
+        // `find_own_channel` observes the final channel produced by
+        // the prior release; otherwise rename-right-after-release
+        // would miss the blob and fail with NotFound.
+        self.wait_for_flush(&from_name);
         let channel = self.find_own_channel(&from_name)?;
         let blob = self
             .blobs
@@ -1945,9 +2252,13 @@ impl Filesystem for ExtensionFs {
             .delete(self.own_pubkey(), &channel)
             .map_err(blob_to_errno)?;
 
-        // Drop the old read-cache slot so a subsequent read of the
-        // new name hits the fresh blob.
+        // Drop every in-memory trace of the old name so readdir /
+        // getattr on the own folder don't still surface it from the
+        // background-flush pending slot.
         self.read_cache.write().unwrap().remove(&from_name);
+        self.pending_writes.write().unwrap().remove(&from_name);
+        self.size_cache.write().unwrap().remove(&from_name);
+        self.times_cache.write().unwrap().remove(&from_name);
         Ok(())
     }
 }
@@ -2223,11 +2534,21 @@ mod tests {
         fs.release(path, fh).unwrap();
         assert_eq!(fs.keystore.len().unwrap(), 1);
 
+        // Drain release1's flush so (a) the open below sees v1 on
+        // chain (not just in the in-memory pending buffer) and
+        // (b) release2's `find_own_channel` observes the v1
+        // channel, which it needs to GC the old key after seal2.
+        fs.drain_pending_flushes();
+
         // Lazy-promote edit.
         let fh = fs.open(path, 0).unwrap();
         let _ = fs.read(path, 0, 100, fh).unwrap();
         fs.write(path, 0, b"version two", fh).unwrap();
         fs.release(path, fh).unwrap();
+
+        // Drain release2's flush so the assertion below sees the
+        // post-GC state (v1 key removed, v2 key present).
+        fs.drain_pending_flushes();
 
         assert_eq!(
             fs.keystore.len().unwrap(),
