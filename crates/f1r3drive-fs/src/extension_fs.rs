@@ -736,28 +736,31 @@ impl ExtensionFs {
         let (listing_envelope, _fp) =
             envelope::wrap_self(&k, &plaintext_filename, bytes).map_err(|_| FtFsError::Io)?;
 
-        let (id, listing_uri, escrow_address) =
-            match (self.factory.as_ref(), self.owner_rev.as_deref()) {
-                (Some(factory), Some(owner_rev)) => {
-                    // On-chain path.
-                    let minted = factory
-                        .mint_listing(owner_rev, price, &listing_envelope.bytes, k.as_bytes())
-                        .map_err(|e| {
-                            warn!(err = ?e, "factory mint deploy failed");
-                            FtFsError::Io
-                        })?;
-                    let id = mint_listing_id();
-                    (id, Some(minted.listing_uri), Some(minted.escrow_address))
-                }
-                _ => {
-                    // Local path (slice-8 behavior).
-                    let id = mint_listing_id();
-                    self.blobs
-                        .put(self.own_pubkey(), &id, &listing_envelope.bytes)
-                        .map_err(blob_to_errno)?;
-                    (id, None, None)
-                }
-            };
+        // Chunk-upload the ciphertext to the Fs-agent bundle under
+        // the owner's prefix, keyed by the fresh listing UUID. Both
+        // the local-only path and the on-chain factory path use the
+        // SAME (prefix, channel) convention — the factory stores a
+        // locator, not the bytes, so we can't inline multi-MiB
+        // ciphertext inside a Rholang deploy (same ceiling PR #53
+        // hit with `dir_write_file_at`).
+        let id = mint_listing_id();
+        self.blobs
+            .put(self.own_pubkey(), &id, &listing_envelope.bytes)
+            .map_err(blob_to_errno)?;
+
+        let (listing_uri, escrow_address) = match (self.factory.as_ref(), self.owner_rev.as_deref())
+        {
+            (Some(factory), Some(owner_rev)) => {
+                let minted = factory
+                    .mint_listing(owner_rev, price, self.own_pubkey(), &id, k.as_bytes())
+                    .map_err(|e| {
+                        warn!(err = ?e, "factory mint deploy failed");
+                        FtFsError::Io
+                    })?;
+                (Some(minted.listing_uri), Some(minted.escrow_address))
+            }
+            _ => (None, None),
+        };
 
         let listing = Listing {
             owner_pubkey_hex: self.own_pubkey().to_string(),
@@ -879,14 +882,26 @@ impl ExtensionFs {
                 FtFsError::Io
             })?;
 
-        // The factory returned (encrypted_blob, k_listing). Decrypt
-        // via unwrap_self and re-wrap as a RECV for ourselves so
-        // the file appears under our prefix.
+        // The factory returned a locator for Alice's ciphertext —
+        // fetch the chunk-stored blob out of the Fs-agent bundle and
+        // then unwrap + re-wrap it as a RECV under Bob's prefix.
+        let encrypted_blob = self
+            .blobs
+            .get(&payload.blob_prefix, &payload.blob_channel)
+            .map_err(blob_to_errno)?
+            .ok_or_else(|| {
+                warn!(
+                    prefix = %payload.blob_prefix,
+                    channel = %payload.blob_channel,
+                    "factory released a locator for a ciphertext that isn't in the bundle"
+                );
+                FtFsError::Io
+            })?;
         let k = f1r3drive_crypto::SymKey::from_bytes(&payload.k_listing).ok_or_else(|| {
             warn!("released K_listing is not 32 bytes");
             FtFsError::Io
         })?;
-        let unwrapped = envelope::unwrap_self(&k, &payload.encrypted_blob).map_err(|e| {
+        let unwrapped = envelope::unwrap_self(&k, &encrypted_blob).map_err(|e| {
             warn!(err = ?e, "unwrap_self of released blob failed");
             FtFsError::Io
         })?;
