@@ -866,30 +866,6 @@ impl ExtensionFs {
         Ok(())
     }
 
-    /// After a successful flush, delete the blob at `old_channel`
-    /// if it differs from the new channel. We swallow + log blob
-    /// errors here: the new blob is already live, and leaving an
-    /// orphaned old blob behind degrades gracefully (future readdir
-    /// skips it on key-fingerprint mismatch, but it costs storage).
-    /// Also GCs the orphaned keystore entry if no other blob
-    /// references the same key.
-    fn gc_replaced_blob(&self, old_channel: Option<&str>, new_channel: &str) {
-        let Some(old) = old_channel else { return };
-        if old == new_channel {
-            return;
-        }
-        // Snapshot the fingerprint from the OLD blob BEFORE deleting
-        // so we can clean up its keystore entry too.
-        let old_fp = self.self_key_fingerprint(old);
-        if let Err(e) = self.blobs.delete(self.own_pubkey(), old) {
-            warn!(err = ?e, old, new = new_channel, "gc of replaced blob failed; orphan left behind");
-            return;
-        }
-        if let Some(fp) = old_fp {
-            self.gc_orphaned_key(&fp);
-        }
-    }
-
     /// Extract the Blake2b fingerprint from a SELF envelope stored
     /// at `channel`. Returns `None` if the blob is missing, isn't
     /// SELF-tagged, or too short to carry one.
@@ -959,27 +935,54 @@ impl ExtensionFs {
         Ok((channel, envelope.bytes))
     }
 
-    /// Encrypt + synchronously upload. Still used by the `fsync`
-    /// path, where the caller is explicitly asking for durability
-    /// before the call returns. The `release` path uses
-    /// `seal_pending` + a background upload instead — see
-    /// `spawn_background_flush`.
-    fn flush_pending(&self, filename: &str, pending: &PendingWrite) -> FtFsResult<String> {
-        let (channel, envelope) = self.seal_pending(filename, pending)?;
-        self.blobs
-            .put(self.own_pubkey(), &channel, &envelope)
-            .map_err(blob_to_errno)?;
-        Ok(channel)
+    /// Seal the pending bytes for `name` and hand the upload to a
+    /// background worker, if there's anything dirty to seal. Shared
+    /// by `release` and `flush` — both run during the Finder copy
+    /// dialog's blocking window, so both must return fast. Returns
+    /// without side-effects (except read-side locks) when the entry
+    /// is absent or clean (Finder emits an extra trailing release
+    /// after its post-check getattr).
+    fn seal_and_spawn_if_dirty(&self, name: &str) -> FtFsResult<()> {
+        // Wait for any prior background flush of this same name to
+        // complete so (a) `find_own_channel` observes the channel
+        // the prior flush landed and (b) the dirty flag reflects
+        // edits made since the last seal.
+        self.wait_for_flush(name);
+
+        // Capture the current blob's channel BEFORE sealing; the
+        // fresh K + fresh channel from `seal_pending` would
+        // otherwise leave the previous blob behind as a duplicate
+        // in readdir.
+        let old_channel = self.find_own_channel(name).ok();
+
+        let seal_outcome = {
+            let g = self.pending_writes.read().unwrap();
+            match g.get(name) {
+                None => None,
+                Some(cell) => {
+                    let mut pw = cell.lock().unwrap();
+                    if !pw.dirty {
+                        None
+                    } else {
+                        let (channel, envelope) = self.seal_pending(name, &pw)?;
+                        let final_size = pw.bytes.len() as u64;
+                        pw.flushing = true;
+                        pw.dirty = false;
+                        Some((channel, envelope, final_size))
+                    }
+                }
+            }
+        };
+        if let Some((channel, envelope, final_size)) = seal_outcome {
+            self.size_cache
+                .write()
+                .unwrap()
+                .insert(name.to_string(), final_size);
+            self.spawn_background_flush(name.to_string(), channel, envelope, old_channel);
+        }
+        Ok(())
     }
 
-    /// Hand a sealed envelope to a background worker thread. The
-    /// caller has already marked the `pending_writes` entry as
-    /// `flushing = true`; this worker drops the entry on success,
-    /// or (on put failure) clears the `flushing` flag so a
-    /// subsequent `release` / `fsync` / overwrite can retry.
-    /// Decouples NFS `release` from the multi-deploy chunked put,
-    /// which used to block the single NFS RPC for up to several
-    /// minutes and trip the client's 60 s timeout.
     fn spawn_background_flush(
         &self,
         name: String,
@@ -1763,63 +1766,12 @@ impl Filesystem for ExtensionFs {
         // so re-opening fetches fresh.
         match ExtPath::parse(path, self) {
             Some(ExtPath::OwnFileEntry(name)) => {
-                // Wait for any prior background flush of this same
-                // name to complete so (a) `find_own_channel` observes
-                // the channel the prior flush landed and (b) the
-                // dirty flag reflects edits made since the last seal
-                // (vs. the trailing-release case from Finder's drag
-                // protocol). Blocking here is bounded by the prior
-                // flush's duration — back-to-back releases on the
-                // same file are the user's own serialization.
-                self.wait_for_flush(&name);
-
-                // Capture the current blob's channel BEFORE sealing.
-                // `seal_pending` mints a fresh K and a fresh
-                // channel; the old blob (if any) would otherwise
-                // linger and show up as a duplicate in readdir.
-                // Covers both own SELF edits and recipient edits of
-                // a RECV blob (RECV→SELF ownership transfer).
-                let old_channel = self.find_own_channel(&name).ok();
-
-                // Encrypt in-memory (fast), then hand the sealed
-                // envelope to a background thread for the (slow,
-                // chunked) chain put. We keep the `pending_writes`
-                // entry in place with `flushing = true` so
-                // getattr/readdir/read see the file during the
-                // flush — the NFS client never sees a release RPC
-                // that blocks for the full chunked put, which used
-                // to trip its 60 s timeout and tear down the mount.
-                //
-                // Trailing release (dirty=false): Finder emits an
-                // extra release after its post-check getattr. We
-                // skip re-sealing bytes that haven't changed since
-                // the last seal, which would otherwise mint a
-                // duplicate blob under a fresh channel.
-                let seal_outcome = {
-                    let g = self.pending_writes.read().unwrap();
-                    match g.get(&name) {
-                        None => None,
-                        Some(cell) => {
-                            let mut pw = cell.lock().unwrap();
-                            if !pw.dirty {
-                                None
-                            } else {
-                                let (channel, envelope) = self.seal_pending(&name, &pw)?;
-                                let final_size = pw.bytes.len() as u64;
-                                pw.flushing = true;
-                                pw.dirty = false;
-                                Some((channel, envelope, final_size))
-                            }
-                        }
-                    }
-                };
-                if let Some((channel, envelope, final_size)) = seal_outcome {
-                    self.size_cache
-                        .write()
-                        .unwrap()
-                        .insert(name.clone(), final_size);
-                    self.spawn_background_flush(name.clone(), channel, envelope, old_channel);
-                }
+                // Seal + spawn a background chain upload if the
+                // pending bytes are dirty. Finder's copy dialog
+                // waits on the preceding `flush` + this `release`,
+                // so both must return fast — the chunked put runs
+                // off the FUSE thread.
+                self.seal_and_spawn_if_dirty(&name)?;
                 self.read_cache.write().unwrap().remove(&name);
             }
             Some(ExtPath::OwnContractTemplateFile { template, name }) => {
@@ -1873,21 +1825,20 @@ impl Filesystem for ExtensionFs {
     }
 
     fn flush(&self, path: &Path, _fh: u64) -> FtFsResult<()> {
-        // Same as release's write-side path, but doesn't drop the
-        // read cache — fsync-style, callers may still read after.
+        // Finder's drag/copy sequence lands here as the NFSv4
+        // COMMIT before release — and the copy-progress dialog is
+        // blocked on the system call returning, so a synchronous
+        // chunked chain put here (10 MiB ≈ 23 s on auto-propose)
+        // keeps the dialog hung even after the bytes have been
+        // written at the write-cache level. Mirror release and
+        // hand the upload to the background worker; the `dirty`
+        // flag on the pending-write entry makes the subsequent
+        // release a no-op so we don't mint a duplicate blob.
         // Contract-template drops aren't flush-safe: the mint
-        // happens on release only, so a mid-write flush is a no-op.
+        // happens on release only, so a mid-write flush is a no-op
+        // for those.
         if let Some(ExtPath::OwnFileEntry(name)) = ExtPath::parse(path, self) {
-            let has_pending = self.pending_writes.read().unwrap().contains_key(&name);
-            if has_pending {
-                let old_channel = self.find_own_channel(&name).ok();
-                let pending = self.pending_writes.write().unwrap().remove(&name);
-                if let Some(cell) = pending {
-                    let pw = cell.into_inner().unwrap();
-                    let new_channel = self.flush_pending(&name, &pw)?;
-                    self.gc_replaced_blob(old_channel.as_deref(), &new_channel);
-                }
-            }
+            self.seal_and_spawn_if_dirty(&name)?;
         }
         Ok(())
     }
