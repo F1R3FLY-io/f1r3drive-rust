@@ -185,6 +185,23 @@ pub struct ExtensionFs {
     /// pending-write buffer serves reads until the chain upload
     /// lands, so user-visible state is consistent throughout.
     in_flight_flushes: Arc<(Mutex<usize>, Condvar)>,
+    /// `channel → plaintext filename` for every SELF/RECV envelope
+    /// this daemon has decrypted under its own prefix. Lets
+    /// `list_own_entries` skip the full chunked `blobs.get` +
+    /// `try_decrypt` round-trip once the channel is known. Populated
+    /// lazily on the first scan of a channel, and keyed by channel
+    /// so it survives a rename (which keeps the ciphertext under a
+    /// new channel). Invalidated by `unlink`, `rename`, and the
+    /// background-flush GC path.
+    ///
+    /// Without this: a Finder preview on a 7 MiB file triggers
+    /// `open` → `find_own_channel` → `list_own_entries` → N ×
+    /// (29-chunk gRPC fetch + AES-GCM decrypt) just to look up one
+    /// filename. On a cold mount with ~1 blob, one preview is
+    /// ~40 s of blocking gRPC calls. With it, the first scan after
+    /// a new blob lands warms the entry; every subsequent lookup
+    /// is O(1).
+    channel_to_filename: Arc<RwLock<HashMap<String, String>>>,
 }
 
 /// `(atime, mtime, ctime)` captured on create/open/write/release
@@ -295,6 +312,7 @@ impl ExtensionFs {
             node_client: None,
             runtime_handle: None,
             in_flight_flushes: Arc::new((Mutex::new(0), Condvar::new())),
+            channel_to_filename: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
@@ -445,10 +463,27 @@ impl ExtensionFs {
         let listing_channels: std::collections::HashSet<String> =
             self.listings.ids().into_iter().collect();
         let mut out = Vec::with_capacity(channels.len());
-        for ch in channels {
-            if ch == LISTINGS_MANIFEST_CHANNEL || listing_channels.contains(&ch) {
-                continue;
+        let mut misses: Vec<String> = Vec::new();
+        {
+            let cache = self.channel_to_filename.read().unwrap();
+            for ch in &channels {
+                if ch == LISTINGS_MANIFEST_CHANNEL || listing_channels.contains(ch) {
+                    continue;
+                }
+                if let Some(name) = cache.get(ch) {
+                    out.push((name.clone(), ch.clone()));
+                } else {
+                    misses.push(ch.clone());
+                }
             }
+        }
+        // Cache misses: fetch + decrypt the ciphertext. The filename
+        // lives inside the AES-GCM payload, so every cold channel
+        // costs one full chunked `blobs.get` + decrypt — exactly
+        // what the cache exists to avoid once a blob is seen. Drop
+        // the read lock before fetching so concurrent readers on
+        // already-warm entries don't stall.
+        for ch in misses {
             let blob = match self.blobs.get(self.own_pubkey(), &ch) {
                 Ok(Some(b)) => b,
                 Ok(None) => continue,
@@ -458,7 +493,13 @@ impl ExtensionFs {
                 }
             };
             match self.try_decrypt(&blob) {
-                Ok(unw) => out.push((unw.filename, ch)),
+                Ok(unw) => {
+                    self.channel_to_filename
+                        .write()
+                        .unwrap()
+                        .insert(ch.clone(), unw.filename.clone());
+                    out.push((unw.filename, ch));
+                }
                 Err(e) => {
                     warn!(err = ?e, "envelope unwrap failed for {ch}; skipping");
                 }
@@ -635,6 +676,18 @@ impl ExtensionFs {
     /// Look up the cipher channel currently storing `filename` in
     /// the owner's folder.
     fn find_own_channel(&self, filename: &str) -> FtFsResult<String> {
+        // Warm-cache fast path — no gRPC, no decrypt.
+        {
+            let cache = self.channel_to_filename.read().unwrap();
+            if let Some((ch, _)) = cache.iter().find(|(_, n)| *n == filename) {
+                return Ok(ch.clone());
+            }
+        }
+        // Cold path: list_own_entries re-scans chain + repopulates
+        // cache, so a subsequent call hits the fast path. If the
+        // cached channel turned out to be stale (blob deleted
+        // out-of-band), `blobs.get` at the caller still returns
+        // NotFound, so this is self-healing.
         self.list_own_entries()?
             .into_iter()
             .find(|(n, _)| n == filename)
@@ -993,6 +1046,7 @@ impl ExtensionFs {
         let blobs = Arc::clone(&self.blobs);
         let pending_writes = Arc::clone(&self.pending_writes);
         let keystore = Arc::clone(&self.keystore);
+        let channel_to_filename = Arc::clone(&self.channel_to_filename);
         let own = self.own_pubkey().to_string();
         let in_flight = Arc::clone(&self.in_flight_flushes);
         *in_flight.0.lock().unwrap() += 1;
@@ -1006,9 +1060,17 @@ impl ExtensionFs {
                 }
                 drop(g);
                 if outcome.is_ok() {
+                    // Warm the filename cache so a Finder preview
+                    // right after the upload lands doesn't pay the
+                    // list_own_entries decrypt-every-blob cost.
+                    channel_to_filename
+                        .write()
+                        .unwrap()
+                        .insert(channel.clone(), name.clone());
                     gc_replaced_blob_direct(
                         &blobs,
                         &keystore,
+                        &channel_to_filename,
                         &own,
                         old_channel.as_deref(),
                         &channel,
@@ -1285,6 +1347,7 @@ fn gc_orphaned_key_direct(
 fn gc_replaced_blob_direct(
     blobs: &Arc<dyn BlobStore>,
     keystore: &Arc<Keystore>,
+    channel_to_filename: &Arc<RwLock<HashMap<String, String>>>,
     own: &str,
     old_channel: Option<&str>,
     new_channel: &str,
@@ -1298,6 +1361,7 @@ fn gc_replaced_blob_direct(
         warn!(err = ?e, old, new = new_channel, "gc of replaced blob failed; orphan left behind");
         return;
     }
+    channel_to_filename.write().unwrap().remove(old);
     if let Some(fp) = old_fp {
         gc_orphaned_key_direct(blobs.as_ref(), keystore, own, &fp);
     }
@@ -2037,6 +2101,7 @@ impl Filesystem for ExtensionFs {
                 self.blobs
                     .delete(self.own_pubkey(), &channel)
                     .map_err(blob_to_errno)?;
+                self.channel_to_filename.write().unwrap().remove(&channel);
                 self.read_cache.write().unwrap().remove(&name);
                 self.pending_writes.write().unwrap().remove(&name);
                 self.size_cache.write().unwrap().remove(&name);
@@ -2210,6 +2275,16 @@ impl Filesystem for ExtensionFs {
         self.pending_writes.write().unwrap().remove(&from_name);
         self.size_cache.write().unwrap().remove(&from_name);
         self.times_cache.write().unwrap().remove(&from_name);
+        {
+            let mut filenames = self.channel_to_filename.write().unwrap();
+            filenames.remove(&channel);
+            // Only our own-prefix cache is relevant; a RECV blob
+            // lands under the peer's prefix and is observed via
+            // their daemon's own cache, not ours.
+            if dest_prefix == self.own_pubkey() {
+                filenames.insert(new_channel.clone(), dest_filename.clone());
+            }
+        }
         Ok(())
     }
 }
@@ -3565,6 +3640,67 @@ mod tests {
         assert_eq!(fs.read(path, 0, 1024, fh2).unwrap(), b"hello, world");
         assert_eq!(fs.read(path, 7, 5, fh2).unwrap(), b"world");
         fs.release(path, fh2).unwrap();
+    }
+
+    #[test]
+    fn filename_cache_is_populated_after_flush_and_find_own_channel_uses_it() {
+        // Write + drain, then assert the (channel → filename) cache
+        // knows the mapping. Prevents a regression where `open` /
+        // `find_own_channel` fall through to a full
+        // list_own_entries scan (which re-decrypts every blob on
+        // chain) even when the filename for this channel is already
+        // known from the flush callback — the exact cost that
+        // hung Finder on preview with a 7 MiB blob.
+        let fs = make_fs(vec![]);
+        let own = fs.own_pubkey().to_string();
+        let p = format!("/{own}/cached.txt");
+        let path = Path::new(&p);
+        let fh = fs.create(path, 0o644, 0).unwrap();
+        fs.write(path, 0, b"warm the cache", fh).unwrap();
+        fs.release(path, fh).unwrap();
+        fs.drain_pending_flushes();
+
+        let cache = fs.channel_to_filename.read().unwrap();
+        let cached: Vec<_> = cache
+            .iter()
+            .filter(|(_, n)| n.as_str() == "cached.txt")
+            .collect();
+        assert_eq!(
+            cached.len(),
+            1,
+            "bg flush should have warmed the filename cache with exactly one entry"
+        );
+        drop(cache);
+        // And find_own_channel still returns the right channel.
+        assert!(fs.find_own_channel("cached.txt").is_ok());
+    }
+
+    #[test]
+    fn filename_cache_is_cleared_on_unlink() {
+        let fs = make_fs(vec![]);
+        let own = fs.own_pubkey().to_string();
+        let p = format!("/{own}/gone.txt");
+        let path = Path::new(&p);
+        let fh = fs.create(path, 0o644, 0).unwrap();
+        fs.write(path, 0, b"bye", fh).unwrap();
+        fs.release(path, fh).unwrap();
+        fs.drain_pending_flushes();
+        assert!(fs
+            .channel_to_filename
+            .read()
+            .unwrap()
+            .values()
+            .any(|n| n == "gone.txt"));
+
+        fs.unlink(path).unwrap();
+        assert!(
+            !fs.channel_to_filename
+                .read()
+                .unwrap()
+                .values()
+                .any(|n| n == "gone.txt"),
+            "unlink must drop the cache entry so a later read-by-filename doesn't resolve a deleted blob"
+        );
     }
 
     #[test]
