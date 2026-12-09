@@ -58,6 +58,21 @@ pub struct NodeClient {
     observer: Option<DeployServiceClient<Channel>>,
 }
 
+/// Cap we raise tonic's per-call message size to. Tonic's default
+/// `max_decoding_message_size` is 4 MiB — small-but-not-negligible
+/// chain-blob reads (encrypted envelope + protobuf framing) trip it.
+/// `ChainBlobStore` chunks its on-wire I/O to stay within the server's
+/// per-deploy phlo cap (CHUNK_BYTES ~ 256 KiB); 16 MiB on the client
+/// decoder matches the server's `api-server.grpc-max-recv-message-size`
+/// default and leaves ample headroom in both directions.
+const GRPC_MAX_MESSAGE_SIZE: usize = 16 * 1024 * 1024;
+
+fn wire_max_msg_sizes(client: DeployServiceClient<Channel>) -> DeployServiceClient<Channel> {
+    client
+        .max_decoding_message_size(GRPC_MAX_MESSAGE_SIZE)
+        .max_encoding_message_size(GRPC_MAX_MESSAGE_SIZE)
+}
+
 impl NodeClient {
     /// Connect with Deploy on `host:port` and Propose on the same host
     /// but `port + 1`. Mirrors the f1r3node layout: the external port
@@ -87,7 +102,7 @@ impl NodeClient {
             .connect()
             .await?;
         Ok(Self {
-            deploy: DeployServiceClient::new(deploy_ch),
+            deploy: wire_max_msg_sizes(DeployServiceClient::new(deploy_ch)),
             propose: ProposeServiceClient::new(propose_ch),
             observer: None,
         })
@@ -103,7 +118,7 @@ impl NodeClient {
             .map_err(|e| ClientError::Sign(format!("bad observer endpoint: {e}")))?
             .connect()
             .await?;
-        self.observer = Some(DeployServiceClient::new(ch));
+        self.observer = Some(wire_max_msg_sizes(DeployServiceClient::new(ch)));
         Ok(self)
     }
 
