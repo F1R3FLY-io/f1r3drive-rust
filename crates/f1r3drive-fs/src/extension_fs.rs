@@ -3328,7 +3328,11 @@ mod tests {
         assert_eq!(fs.read(path, 0, 100, fh).unwrap(), b"version two");
 
         // BlobStore sanity: exactly one blob under own prefix.
-        // (plus the manifest + no listings, so expect 2 channels)
+        // Drain so release2's background flush has finished its GC
+        // of release1's channel — otherwise the assertion races on
+        // slower runners (observed on CI macos-latest; local macOS
+        // typically wins the race).
+        fs.drain_pending_flushes();
         let channels = fs.blobs.list(&own).unwrap();
         let non_manifest: Vec<_> = channels
             .iter()
