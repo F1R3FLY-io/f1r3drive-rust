@@ -97,18 +97,28 @@ impl FactoryClient {
         }
     }
 
-    /// Mint a factory on-chain for `(price, encrypted_blob, k_listing)`.
-    /// `plaintext_filename` is encoded into the Rholang contract as the
-    /// publicly-visible filename for buyers.
+    /// Mint a factory on-chain for `(price, blob_prefix, blob_channel,
+    /// k_listing)`. The caller must have already chunk-uploaded the
+    /// ciphertext to the Fs-agent bundle at `(blob_prefix, blob_channel)`
+    /// before invoking this — the factory contract stores just the
+    /// locator, not the bytes (see `paid_transfer_mint` for why).
     pub fn mint_listing(
         &self,
         owner_rev: &str,
         price: u64,
-        encrypted_blob: &[u8],
+        blob_prefix: &str,
+        blob_channel: &str,
         k_listing: &[u8],
     ) -> FactoryResult<MintedListing> {
         let nonce = fresh_nonce();
-        let snippet = paid_transfer_mint(owner_rev, price, encrypted_blob, k_listing, &nonce);
+        let snippet = paid_transfer_mint(
+            owner_rev,
+            price,
+            blob_prefix,
+            blob_channel,
+            k_listing,
+            &nonce,
+        );
         let channel = format!("{PAID_TRANSFER_MINT_REPLY_PREFIX}{nonce}");
         let reply = self.sign_propose_fetch(snippet.term(), &channel)?;
         let payload = decode_mint_reply(reply).map_err(FactoryError::Agent)?;

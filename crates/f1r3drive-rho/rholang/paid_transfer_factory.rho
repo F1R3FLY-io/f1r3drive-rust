@@ -23,8 +23,13 @@
 //                             captured at mint); only she can rmdir
 //                             the listing
 //   {PRICE}                 — purchase price in atomic REV units
-//   {ENCRYPTED_BLOB}        — client-encrypted file bytes (SELF
-//                             envelope under K_listing)
+//   {BLOB_PREFIX}           — the pubkey hex the ciphertext is
+//                             stored under in the shard's Fs-agent
+//                             bundle (Alice's own prefix at mint)
+//   {BLOB_CHANNEL}          — the channel name within that prefix
+//                             (the daemon reuses the listing UUID
+//                             so one lookup hits both the listing
+//                             record and the ciphertext)
 //   {K_LISTING}             — raw 32-byte symmetric key (released
 //                             to validated buyers so their daemon
 //                             can decrypt + locally re-wrap as RECV)
@@ -32,17 +37,27 @@
 //                             observation channel the mint reply
 //                             fans out to (per-deploy nonce suffix).
 //
+// Rationale for storing blobPrefix + blobChannel instead of the
+// ciphertext itself: a single Rholang deploy whose term carries a
+// multi-MiB `ByteArray` literal either trips the server's inbound
+// gRPC cap (default 16 MiB) or exhausts the 20 M per-deploy phlo
+// budget mid-parse. PR #53 solved the equivalent problem for
+// `dir_write_file_at` by chunking the write across many small
+// deploys. The factory sidesteps it the same way: the daemon
+// chunk-uploads the ciphertext via `ChainBlobStore::put` first,
+// then the mint deploy carries just two short strings.
+//
 // Reply shapes:
 //   mint       → [true, listingUri, escrowAddress] | [false, code, msg]
-//   release    → [true, encryptedBlob, kListing] | [false, code, msg]
+//   release    → [true, blobPrefix, blobChannel, kListing] | [false, code, msg]
 //   rmdir      → [true] | [false, code, msg]
 //
 // Factory method names mirror the FUSE op the daemon invokes them
 // from: `rmdir` is the on-chain half of `rmdir /<listing-uuid>/`
 // on the mount surface.
 //
-// Listing state is a 6-tuple
-//   (ownerRev, ownerDeployerId, price, blob, k, releasedCount)
+// Listing state is a 7-tuple
+//   (ownerRev, ownerDeployerId, price, blobPrefix, blobChannel, k, releasedCount)
 // stored at `listingState` and taken+put each release so the
 // released-count update is atomic.
 
@@ -97,7 +112,8 @@ in {
               {OWNER_REV},
               {OWNER_DEPLOYER_ID},
               {PRICE},
-              {ENCRYPTED_BLOB},
+              {BLOB_PREFIX},
+              {BLOB_CHANNEL},
               {K_LISTING},
               0
             )) |
@@ -118,15 +134,15 @@ in {
                   // `price` REV into `escrowAddress`. We verify by
                   // checking the escrow balance has advanced by
                   // `price * (releasedCount + 1)` and, if so,
-                  // bump the count + release the blob + K. The
-                  // take+put on `listingState` serialises
+                  // bump the count + release the blob location + K.
+                  // The take+put on `listingState` serialises
                   // concurrent releases: a second buyer whose
                   // transfer hasn't landed yet will see the new
                   // threshold and fail with FSERR_NOT_PAID; they
                   // retry after their transfer confirms.
                   for (@st <- listingState) {
                     match st {
-                      (ownerRev, ownerDeployerId, price, blob, k, released) => {
+                      (ownerRev, ownerDeployerId, price, blobPrefix, blobChannel, k, released) => {
                         new balanceCh in {
                           @escrowVault!("balance", *balanceCh) |
                           for (@balance <- balanceCh) {
@@ -139,11 +155,12 @@ in {
                                 ownerRev,
                                 ownerDeployerId,
                                 price,
-                                blob,
+                                blobPrefix,
+                                blobChannel,
                                 k,
                                 released + 1
                               )) |
-                              replyCh!([true, blob, k])
+                              replyCh!([true, blobPrefix, blobChannel, k])
                             } else {
                               listingState!(st) |
                               replyCh!([
@@ -168,7 +185,7 @@ in {
                   // stored body (which would resolve to the
                   // factory-publisher's id — same stored-contract
                   // gotcha as rmdir).
-                  for (@(ownerRev, ownerDeployerId, _, _, _, _) <<- listingState) {
+                  for (@(ownerRev, ownerDeployerId, _, _, _, _, _) <<- listingState) {
                     if (args == ownerDeployerId) {
                       new balanceCh, swResultCh in {
                         @escrowVault!("balance", *balanceCh) |
@@ -209,7 +226,7 @@ in {
                   // invoker's. The paid_transfer_rmdir client
                   // snippet captures `*deployerId` in the
                   // caller's own deploy context and forwards it.
-                  for (@(_, ownerDeployerId, _, _, _, _) <<- listingState) {
+                  for (@(_, ownerDeployerId, _, _, _, _, _) <<- listingState) {
                     if (args == ownerDeployerId) {
                       for (@_ <- listingState) {
                         replyCh!([true])

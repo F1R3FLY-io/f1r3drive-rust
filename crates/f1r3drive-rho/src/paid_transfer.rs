@@ -38,7 +38,8 @@ use crate::snippet::Snippet;
 
 /// Factory contract source. Placeholders:
 /// `{OWNER_REV}`, `{OWNER_DEPLOYER_ID}`, `{PRICE}`,
-/// `{ENCRYPTED_BLOB}`, `{K_LISTING}`, `{MINT_REPLY_CHANNEL}`.
+/// `{BLOB_PREFIX}`, `{BLOB_CHANNEL}`, `{K_LISTING}`,
+/// `{MINT_REPLY_CHANNEL}`.
 const FACTORY_RHO: &str = include_str!("../rholang/paid_transfer_factory.rho");
 
 /// Prefix for the per-deploy observation channel the mint snippet
@@ -58,14 +59,22 @@ pub const PAID_TRANSFER_RMDIR_REPLY_PREFIX: &str = "paid_transfer:rmdir-reply:";
 ///
 /// `owner_rev` is Alice's base58 REV address (not pubkey hex — the
 /// vault system identifies accounts by REV address).
-/// `price` is in atomic REV units. `encrypted_blob` is Alice's
-/// pre-SELF-wrapped file (daemon-side crypto); `k_listing` is the
-/// 32-byte symmetric key that unlocks it. `reply_nonce` must be
-/// unique per deploy for signed callers to find their own URI.
+/// `price` is in atomic REV units. `blob_prefix` + `blob_channel`
+/// locate Alice's pre-chunked ciphertext in the shard's Fs-agent
+/// bundle; the daemon chunk-uploads via `ChainBlobStore::put` *before*
+/// calling this, because a single Rholang term carrying the raw
+/// ciphertext as a `ByteArray` literal would trip the server's
+/// inbound gRPC cap or exhaust the 20 M per-deploy phlo budget
+/// (same ceiling PR #53 lifted for `dir_write_file_at`).
+/// `k_listing` is the 32-byte symmetric key the factory releases
+/// to validated buyers so their daemon can decrypt the ciphertext
+/// after fetching it. `reply_nonce` must be unique per deploy for
+/// signed callers to find their own URI.
 pub fn paid_transfer_mint(
     owner_rev: &str,
     price: u64,
-    encrypted_blob: &[u8],
+    blob_prefix: &str,
+    blob_channel: &str,
     k_listing: &[u8],
     reply_nonce: &str,
 ) -> Snippet {
@@ -74,7 +83,8 @@ pub fn paid_transfer_mint(
         .replace("{OWNER_REV}", &rho_string(owner_rev))
         .replace("{OWNER_DEPLOYER_ID}", "*deployerIdAtMint")
         .replace("{PRICE}", &price.to_string())
-        .replace("{ENCRYPTED_BLOB}", &rho_bytes(encrypted_blob))
+        .replace("{BLOB_PREFIX}", &rho_string(blob_prefix))
+        .replace("{BLOB_CHANNEL}", &rho_string(blob_channel))
         .replace("{K_LISTING}", &rho_bytes(k_listing))
         .replace("{MINT_REPLY_CHANNEL}", &rho_string(&reply_channel));
 
@@ -246,23 +256,26 @@ pub fn decode_mint_reply(reply: FsReply) -> Result<MintReplyPayload, PaidTransfe
 }
 
 /// Decode a `paid_transfer_purchase` reply. Expects
-/// `[true, encryptedBlob_bytes, kListing_bytes]`. The caller's
-/// daemon decrypts the blob with `k_listing` locally and re-wraps
-/// as a RECV for the buyer's own prefix.
+/// `[true, blobPrefix_str, blobChannel_str, kListing_bytes]`. The
+/// caller's daemon fetches the ciphertext from the Fs-agent bundle
+/// at `(blobPrefix, blobChannel)`, decrypts with `kListing`, and
+/// re-wraps as a RECV under the buyer's own prefix.
 pub fn decode_purchase_reply(reply: FsReply) -> Result<PurchasePayload, PaidTransferError> {
     match reply {
         FsReply::Ok { payload } => {
-            if payload.len() < 2 {
+            if payload.len() < 3 {
                 return Err(PaidTransferError::MalformedPayload);
             }
-            let encrypted_blob = par_as_bytes(&payload[0])
-                .ok_or(PaidTransferError::MalformedPayload)?
-                .to_vec();
-            let k_listing = par_as_bytes(&payload[1])
+            let blob_prefix =
+                par_as_string(&payload[0]).ok_or(PaidTransferError::MalformedPayload)?;
+            let blob_channel =
+                par_as_string(&payload[1]).ok_or(PaidTransferError::MalformedPayload)?;
+            let k_listing = par_as_bytes(&payload[2])
                 .ok_or(PaidTransferError::MalformedPayload)?
                 .to_vec();
             Ok(PurchasePayload {
-                encrypted_blob,
+                blob_prefix,
+                blob_channel,
                 k_listing,
             })
         }
@@ -278,10 +291,14 @@ pub fn decode_rmdir_reply(reply: FsReply) -> Result<(), PaidTransferError> {
     }
 }
 
-/// Successful payload of a paid-transfer purchase.
+/// Successful payload of a paid-transfer purchase. The ciphertext
+/// itself lives in the Fs-agent bundle at `(blob_prefix, blob_channel)`
+/// — the factory only ever stored a reference to it because the raw
+/// bytes wouldn't fit in a single Rholang term.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PurchasePayload {
-    pub encrypted_blob: Vec<u8>,
+    pub blob_prefix: String,
+    pub blob_channel: String,
     pub k_listing: Vec<u8>,
 }
 
@@ -336,7 +353,7 @@ mod tests {
 
     #[test]
     fn mint_embeds_factory_contract() {
-        let s = paid_transfer_mint(SAMPLE_REV, 100, b"blob", b"key32", "n");
+        let s = paid_transfer_mint(SAMPLE_REV, 100, "0401aa", "listing-uuid-0", b"key32", "n");
         let term = s.term();
         // The factory source should be substituted in.
         assert!(term.contains("contract factory("));
@@ -350,7 +367,7 @@ mod tests {
 
     #[test]
     fn mint_substitutes_price_as_literal_int() {
-        let s = paid_transfer_mint(SAMPLE_REV, 42, b"blob", b"key32", "n");
+        let s = paid_transfer_mint(SAMPLE_REV, 42, "0401aa", "listing-uuid-0", b"key32", "n");
         let term = s.term();
         // Price appears as a bare int (no quoting), owner_rev as string.
         assert!(term.contains("42"));
@@ -358,17 +375,19 @@ mod tests {
     }
 
     #[test]
-    fn mint_substitutes_bytes_as_hex_slice() {
-        let s = paid_transfer_mint(SAMPLE_REV, 1, &[0xde, 0xad, 0xbe, 0xef], &[0xca, 0xfe], "n");
+    fn mint_substitutes_locator_as_strings_and_k_as_hex_slice() {
+        let s = paid_transfer_mint(SAMPLE_REV, 1, "040100", "listing-01", &[0xca, 0xfe], "n");
         let term = s.term();
-        // Each byte array uses the `.hexToBytes().slice(1, N+1)` idiom.
-        assert!(term.contains("\"0xdeadbeef\".hexToBytes().slice(1, 5)"));
+        // blob_prefix + blob_channel appear as Rholang string literals.
+        assert!(term.contains("\"040100\""));
+        assert!(term.contains("\"listing-01\""));
+        // k_listing uses the `.hexToBytes().slice(1, N+1)` idiom.
         assert!(term.contains("\"0xcafe\".hexToBytes().slice(1, 3)"));
     }
 
     #[test]
     fn mint_captures_owner_deployer_id_at_execution() {
-        let s = paid_transfer_mint(SAMPLE_REV, 1, b"x", b"y", "n");
+        let s = paid_transfer_mint(SAMPLE_REV, 1, "prefix", "channel", b"y", "n");
         let term = s.term();
         // Outer wrapper binds a fresh `deployerIdAtMint` channel.
         assert!(term.contains("new deployerIdAtMint(`rho:system:deployerId`)"));
@@ -381,7 +400,7 @@ mod tests {
         // The outer wrapper's first name is `deployerIdAtMint`, so
         // the factory's own `new return, ...` becomes the second-level
         // frame. Verify both wrappers are present.
-        let s = paid_transfer_mint(SAMPLE_REV, 1, b"x", b"y", "n");
+        let s = paid_transfer_mint(SAMPLE_REV, 1, "prefix", "channel", b"y", "n");
         let term = s.term();
         assert!(term.contains("new deployerIdAtMint"));
         assert!(term.contains("new return,"));
@@ -469,8 +488,8 @@ mod tests {
     }
 
     #[test]
-    fn empty_blob_still_renders_a_valid_byte_literal() {
-        let s = paid_transfer_mint(SAMPLE_REV, 1, b"", b"", "n");
+    fn empty_k_listing_still_renders_a_valid_byte_literal() {
+        let s = paid_transfer_mint(SAMPLE_REV, 1, "", "", b"", "n");
         let term = s.term();
         assert!(term.contains("\"\".hexToBytes()"));
     }
@@ -575,12 +594,17 @@ mod tests {
     }
 
     #[test]
-    fn purchase_reply_decodes_blob_and_key() {
+    fn purchase_reply_decodes_locator_and_key() {
         let ok = FsReply::Ok {
-            payload: vec![bytes_par(b"ciphertext"), bytes_par(b"keybytes")],
+            payload: vec![
+                string_par("0401aa"),
+                string_par("listing-uuid-xyz"),
+                bytes_par(b"keybytes"),
+            ],
         };
         let payload = decode_purchase_reply(ok).unwrap();
-        assert_eq!(payload.encrypted_blob, b"ciphertext");
+        assert_eq!(payload.blob_prefix, "0401aa");
+        assert_eq!(payload.blob_channel, "listing-uuid-xyz");
         assert_eq!(payload.k_listing, b"keybytes");
     }
 

@@ -151,7 +151,14 @@ async fn mint_and_get_payload(
     owner_rev: &str,
 ) -> MintReplyPayload {
     let nonce = fresh_nonce();
-    let mint = paid_transfer_mint(owner_rev, 1, b"factory-blob", &[0u8; 32], &nonce);
+    let mint = paid_transfer_mint(
+        owner_rev,
+        1,
+        "alice-prefix",
+        "listing-channel",
+        &[0u8; 32],
+        &nonce,
+    );
     let block_hash = submit_signed(client, signer, mint.term())
         .await
         .expect("signed mint deploy")
@@ -217,13 +224,25 @@ async fn mint_returns_a_listing_uri() {
 
     let alice = KeyPair::from_private_hex(ALICE_PRIVATE_KEY_HEX).expect("parse alice key");
 
-    // Encrypted blob + K_listing shape is opaque to the factory —
-    // use fixed test bytes so the Rholang literal is small.
-    let encrypted_blob = b"ciphertext-stand-in";
+    // (blob_prefix, blob_channel) + K_listing is what the factory
+    // stores now. The actual ciphertext lives in the Fs-agent
+    // bundle, uploaded chunk-wise by the daemon before mint; this
+    // smoke test just wants the mint deploy to admit + emit a URI,
+    // so hard-coded test values are fine (the factory never reads
+    // them except to copy them into the state tuple).
+    let blob_prefix = "alice-prefix-stand-in";
+    let blob_channel = "listing-channel-stand-in";
     let k_listing = [0x11u8; 32];
 
     let nonce = fresh_nonce();
-    let mint = paid_transfer_mint(ALICE_REV_ADDRESS, 1_000, encrypted_blob, &k_listing, &nonce);
+    let mint = paid_transfer_mint(
+        ALICE_REV_ADDRESS,
+        1_000,
+        blob_prefix,
+        blob_channel,
+        &k_listing,
+        &nonce,
+    );
 
     // Exploratory first — proves the Rholang parses + the vault
     // lookup succeeds + `insertArbitrary` returns a URI.
@@ -294,15 +313,53 @@ async fn complete_paid_transfer_flow_decrypts_the_sold_file() {
 
     let alice = KeyPair::from_private_hex(ALICE_PRIVATE_KEY_HEX).expect("parse alice key");
 
-    // Step 1: Alice signs + submits the real `paid_transfer_mint`.
-    // Reply yields `(listing_uri, escrow_address)` — both anchored
-    // on-chain, both needed for the purchase that follows.
+    // Step 1a: Chunk-upload the ciphertext to the Fs-agent bundle
+    // via `ChainBlobStore::put`, keyed by a fresh listing UUID.
+    // The factory never sees the ciphertext — only the (prefix,
+    // channel) locator that points at this blob. This is the same
+    // shape the daemon uses in `mint_listing_from_drop`.
+    use f1r3drive_fs::blob_store::BlobStore;
+    use f1r3drive_fs::chain_blob_store::ChainBlobStore;
+    let runtime_handle = tokio::runtime::Handle::current();
+    let blob_client = NodeClient::connect(&host, port)
+        .await
+        .expect("second client for blob uploads");
+    let blob_store = ChainBlobStore::new(
+        runtime_handle.clone(),
+        blob_client,
+        alice.clone(),
+        "root".to_string(),
+        false,
+        "root".to_string(),
+        None,
+    );
+    let alice_prefix = hex::encode(alice.public_key_bytes());
+    let listing_channel = f1r3drive_fs::contract_template::mint_listing_id();
+    tokio::task::spawn_blocking({
+        let blob_store = blob_store;
+        let alice_prefix = alice_prefix.clone();
+        let listing_channel = listing_channel.clone();
+        let ciphertext = envelope.bytes.clone();
+        move || {
+            blob_store
+                .put(&alice_prefix, &listing_channel, &ciphertext)
+                .expect("chunk upload of ciphertext before mint");
+        }
+    })
+    .await
+    .expect("spawn_blocking join");
+
+    // Step 1b: Alice signs + submits the real `paid_transfer_mint`
+    // with the locator. Reply yields `(listing_uri, escrow_address)`
+    // — both anchored on-chain, both needed for the purchase that
+    // follows.
     let mint_nonce = fresh_nonce();
     let price: u64 = 1_000;
     let mint = paid_transfer_mint(
         ALICE_REV_ADDRESS,
         price,
-        &envelope.bytes,
+        &alice_prefix,
+        &listing_channel,
         k_listing.as_bytes(),
         &mint_nonce,
     );
@@ -389,23 +446,45 @@ async fn complete_paid_transfer_flow_decrypts_the_sold_file() {
          FSERR_VAULT_LOOKUP / FSERR_NOT_PAID",
     );
 
-    // What came back must be exactly what we handed in: the factory
-    // is content-opaque, it just stores + releases.
-    assert_eq!(
-        payload.encrypted_blob, envelope.bytes,
-        "released blob should match the SELF envelope Alice minted",
-    );
+    // What came back must be the locator we minted with + the K.
+    // The factory never sees the ciphertext; it just stores the
+    // (prefix, channel) reference.
+    assert_eq!(payload.blob_prefix, alice_prefix);
+    assert_eq!(payload.blob_channel, listing_channel);
     assert_eq!(
         payload.k_listing,
         k_listing.as_bytes(),
         "released K must match the one Alice minted",
     );
 
-    // The real smoke test: can Bob (= whoever holds K_listing)
-    // actually decrypt?
+    // Follow the locator: fetch the ciphertext from the Fs-agent
+    // bundle, then decrypt with the released K and verify the
+    // plaintext round-trips.
+    let fetch_client = NodeClient::connect(&host, port)
+        .await
+        .expect("third client for blob fetch");
+    let fetch_store = ChainBlobStore::new(
+        runtime_handle,
+        fetch_client,
+        alice.clone(),
+        "root".to_string(),
+        false,
+        "root".to_string(),
+        None,
+    );
+    let encrypted_blob = tokio::task::spawn_blocking({
+        let prefix = payload.blob_prefix.clone();
+        let channel = payload.blob_channel.clone();
+        move || fetch_store.get(&prefix, &channel)
+    })
+    .await
+    .expect("spawn_blocking join")
+    .expect("blob fetch")
+    .expect("factory released a locator but the ciphertext isn't in the bundle");
+    assert_eq!(encrypted_blob, envelope.bytes);
     let decrypted_k = f1r3drive_crypto::SymKey::from_bytes(&payload.k_listing)
         .expect("K_listing must be 32 bytes");
-    let unwrapped = envelope::unwrap_self(&decrypted_k, &payload.encrypted_blob)
+    let unwrapped = envelope::unwrap_self(&decrypted_k, &encrypted_blob)
         .expect("unwrap_self with the released K");
     assert_eq!(unwrapped.plaintext, plaintext);
     assert_eq!(unwrapped.filename, plaintext_filename);
@@ -505,7 +584,14 @@ async fn mint_reply_has_the_tagged_shape() {
         .await
         .expect("connect to node");
 
-    let mint = paid_transfer_mint(ALICE_REV_ADDRESS, 1, b"x", &[0u8; 32], &fresh_nonce());
+    let mint = paid_transfer_mint(
+        ALICE_REV_ADDRESS,
+        1,
+        "prefix",
+        "channel",
+        &[0u8; 32],
+        &fresh_nonce(),
+    );
     let exploratory = client
         .exploratory_deploy(mint.term(), "", false)
         .await
