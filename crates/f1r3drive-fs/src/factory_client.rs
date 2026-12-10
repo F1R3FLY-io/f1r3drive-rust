@@ -151,9 +151,9 @@ impl FactoryClient {
     /// 3. Transfers `price` REV from the buyer's vault to
     ///    `escrow_address` (the factory-owned escrow vault).
     /// 4. On transfer success, invokes `factory.release(buyer_rev)`
-    ///    which verifies the escrow balance has advanced by at
-    ///    least `price * (releasedCount + 1)` and emits
-    ///    `[true, encryptedBlob, kListing]`.
+    ///    which verifies the escrow balance covers `price`, drains
+    ///    `price` out of escrow into the owner's vault, and emits
+    ///    `[true, blobPrefix, blobChannel, kListing]`.
     ///
     /// `buyer_rev` must correspond to the signer's REV address;
     /// `escrow_address` + `price` come from the listing's `.info`

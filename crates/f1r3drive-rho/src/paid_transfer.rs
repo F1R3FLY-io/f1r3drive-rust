@@ -120,8 +120,11 @@ pub fn paid_transfer_purchase(
     // `feedback_paid_transfer_authkey_ocap` for why forwarding
     // through the factory doesn't work), then calls
     // `factory!("release", buyer_rev, ...)` which verifies the
-    // escrow balance has advanced by `price * (releasedCount + 1)`
-    // and emits `[true, encryptedBlob, kListing]`.
+    // escrow balance covers `price`, drains `price` out of escrow
+    // into the owner's vault (factory's own scope), and emits
+    // `[true, blobPrefix, blobChannel, kListing]`. Buyer pays and
+    // seller is paid in this single buyer-signed deploy — no
+    // separate sweep needed.
     //
     // The whole thing is one deploy so the transfer + release are
     // atomic from the caller's perspective: either both land in the
