@@ -56,10 +56,15 @@
 // from: `rmdir` is the on-chain half of `rmdir /<listing-uuid>/`
 // on the mount surface.
 //
-// Listing state is a 7-tuple
-//   (ownerRev, ownerDeployerId, price, blobPrefix, blobChannel, k, releasedCount)
-// stored at `listingState` and taken+put each release so the
-// released-count update is atomic.
+// Listing state is a 6-tuple
+//   (ownerRev, ownerDeployerId, price, blobPrefix, blobChannel, k)
+// stored at `listingState`. No released-count — each release
+// drains `price` from the escrow to the owner's vault inline (see
+// `"release"` below), so the "has this buyer paid?" check is
+// simply `escrowBalance >= price` at the moment the factory runs.
+// The take+put on `listingState` serialises concurrent releases
+// so the balance-check + escrow-drain pair is atomic against the
+// escrow vault.
 
 new return,
     rl(`rho:registry:lookup`),
@@ -105,17 +110,16 @@ in {
       for (@maybeEscrow <- escrowVaultCh) {
         match maybeEscrow {
           (true, escrowVault) => {
-            // Seed listing state. 6-tuple so the release path can
-            // atomically bump `releasedCount` with the take+put
-            // pattern.
+            // Seed listing state. 6-tuple; the release path takes
+            // + puts to serialise the balance-check + escrow-drain
+            // pair against concurrent buyers.
             listingState!((
               {OWNER_REV},
               {OWNER_DEPLOYER_ID},
               {PRICE},
               {BLOB_PREFIX},
               {BLOB_CHANNEL},
-              {K_LISTING},
-              0
+              {K_LISTING}
             )) |
 
             contract factory(@method, @args, replyCh) = {
@@ -132,41 +136,64 @@ in {
                 "release" => {
                   // The buyer has (in their own deploy) transferred
                   // `price` REV into `escrowAddress`. We verify by
-                  // checking the escrow balance has advanced by
-                  // `price * (releasedCount + 1)` and, if so,
-                  // bump the count + release the blob location + K.
+                  // peeking at the escrow balance; if it covers the
+                  // price we transfer `price` out of escrow into the
+                  // owner's own vault (in the factory's scope — the
+                  // escrow authKey was bound at mint) and emit the
+                  // blob locator + K to the buyer. Buyer pays, owner
+                  // is paid, blob is released, all inside this single
+                  // buyer-signed deploy.
+                  //
                   // The take+put on `listingState` serialises
-                  // concurrent releases: a second buyer whose
-                  // transfer hasn't landed yet will see the new
-                  // threshold and fail with FSERR_NOT_PAID; they
-                  // retry after their transfer confirms.
+                  // concurrent releases against the escrow balance:
+                  // the drain is atomic with the check, so two
+                  // competing buyers can't both drain against the
+                  // same deposit. A second buyer whose transfer
+                  // hasn't landed yet sees a balance below `price`
+                  // and fails with FSERR_NOT_PAID; they retry after
+                  // their transfer confirms.
                   for (@st <- listingState) {
                     match st {
-                      (ownerRev, ownerDeployerId, price, blobPrefix, blobChannel, k, released) => {
+                      (ownerRev, ownerDeployerId, price, blobPrefix, blobChannel, k) => {
                         new balanceCh in {
                           @escrowVault!("balance", *balanceCh) |
                           for (@balance <- balanceCh) {
                             // `balance` is a `GBigInt` from the vault;
-                            // `price * (released + 1)` is a `GInt`. The
-                            // vault's compare op is strict on types, so
-                            // coerce the right-hand side.
-                            if (balance >= (price * (released + 1)).toBigInt()) {
-                              listingState!((
-                                ownerRev,
-                                ownerDeployerId,
-                                price,
-                                blobPrefix,
-                                blobChannel,
-                                k,
-                                released + 1
-                              )) |
-                              replyCh!([true, blobPrefix, blobChannel, k])
+                            // `price` is a `GInt`. The vault's
+                            // compare op is strict on types, so coerce
+                            // the right-hand side.
+                            if (balance >= price.toBigInt()) {
+                              new payoutCh in {
+                                @escrowVault!(
+                                  "transfer",
+                                  ownerRev,
+                                  price,
+                                  authKey,
+                                  *payoutCh
+                                ) |
+                                for (@payout <- payoutCh) {
+                                  match payout {
+                                    (true, _) => {
+                                      listingState!(st) |
+                                      replyCh!([true, blobPrefix, blobChannel, k])
+                                    }
+                                    (false, msg) => {
+                                      listingState!(st) |
+                                      replyCh!([
+                                        false,
+                                        "FSERR_PAYOUT_FAILED",
+                                        msg
+                                      ])
+                                    }
+                                  }
+                                }
+                              }
                             } else {
                               listingState!(st) |
                               replyCh!([
                                 false,
                                 "FSERR_NOT_PAID",
-                                "escrow balance below expected threshold"
+                                "escrow balance below listing price"
                               ])
                             }
                           }
@@ -177,15 +204,19 @@ in {
                 }
 
                 "sweep" => {
-                  // Alice-only: move accumulated escrow balance to
-                  // Alice's own vault. Caller forwards their
-                  // deployer id (same shape as rmdir below) so we
-                  // can verify owner-only without reading
-                  // `rho:system:deployerId` from inside this
-                  // stored body (which would resolve to the
-                  // factory-publisher's id — same stored-contract
-                  // gotcha as rmdir).
-                  for (@(ownerRev, ownerDeployerId, _, _, _, _, _) <<- listingState) {
+                  // Alice-only: move the escrow vault's balance to
+                  // Alice's own vault. The `release` method now
+                  // drains `price` to Alice on each sale, so this
+                  // is normally a no-op; it stays as a safety net
+                  // for dust / direct-deposit balances that might
+                  // accumulate in the escrow outside the release
+                  // path. Caller forwards their deployer id (same
+                  // shape as rmdir below) so we can verify owner-
+                  // only without reading `rho:system:deployerId`
+                  // from inside this stored body (which would
+                  // resolve to the factory-publisher's id — same
+                  // stored-contract gotcha as rmdir).
+                  for (@(ownerRev, ownerDeployerId, _, _, _, _) <<- listingState) {
                     if (args == ownerDeployerId) {
                       new balanceCh, swResultCh in {
                         @escrowVault!("balance", *balanceCh) |
@@ -226,7 +257,7 @@ in {
                   // invoker's. The paid_transfer_rmdir client
                   // snippet captures `*deployerId` in the
                   // caller's own deploy context and forwards it.
-                  for (@(_, ownerDeployerId, _, _, _, _, _) <<- listingState) {
+                  for (@(_, ownerDeployerId, _, _, _, _) <<- listingState) {
                     if (args == ownerDeployerId) {
                       for (@_ <- listingState) {
                         replyCh!([true])
