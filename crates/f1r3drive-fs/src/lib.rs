@@ -38,7 +38,7 @@ pub use contract_template::{
 };
 pub use extension_fs::{
     ExtPath, ExtensionFs, ExtensionFsConfig, LISTINGS_MANIFEST_CHANNEL, LISTING_INFO_FILE,
-    PAID_TRANSFER_DIR, PUBKEY_HEX_LEN,
+    PUBKEY_HEX_LEN, TOKENIZED_TRANSFER_DIR,
 };
 pub use factory_client::{FactoryClient, FactoryError, FactoryResult, MintedListing};
 pub use fs::F1r3Fs;

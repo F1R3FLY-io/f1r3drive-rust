@@ -31,7 +31,7 @@
 //! /
 //! ├── <my-pubkey-130hex>/              daemon's own identity folder
 //! │   ├── .tokens/<denom>-REV.<i>.token
-//! │   ├── Paid transfer/               factory template
+//! │   ├── Tokenized Transfer/          factory template
 //! │   └── <plaintext-filenames>        (slice 4+)
 //! └── <other-pubkey-130hex>/           tracked foreign identities;
 //!                                      readdir returns empty for us
@@ -77,11 +77,11 @@ pub const PUBKEY_HEX_LEN: usize = 130;
 /// Name of the per-wallet token subtree (unchanged from ADR-0001).
 pub const TOKENS_DIR: &str = ".tokens";
 
-/// Name of the fixed Paid-transfer factory folder. Kept as a
+/// Name of the fixed Tokenized-Transfer factory folder. Kept as a
 /// top-level public constant so existing callers (and the parse-time
 /// shape checks) don't have to go through the registry for the
 /// common case. The registry itself holds the canonical list.
-pub const PAID_TRANSFER_DIR: &str = "Paid transfer";
+pub const TOKENIZED_TRANSFER_DIR: &str = "Tokenized Transfer";
 
 /// Reserved BlobStore channel name holding a JSON manifest of the
 /// owner's active listings. Tracked peers read it on `readdir /` to
@@ -1258,7 +1258,7 @@ pub enum ExtPath {
     /// `/<my-pubkey>/.tokens/<denom>-REV.<idx>.token`
     OwnTokenFile { denom: u64, index: u64 },
     /// `/<my-pubkey>/<template>/` where `<template>` is a registered
-    /// contract-folder (e.g. `Paid transfer`).
+    /// contract-folder (e.g. `Tokenized Transfer`).
     OwnContractTemplateDir(&'static str),
     /// `/<my-pubkey>/<template>/<filename>` — a file dropped into a
     /// contract-folder. `release` on this path triggers the
@@ -2022,7 +2022,7 @@ impl Filesystem for ExtensionFs {
             Some(ExtPath::OwnContractTemplateFile { template, name }) => {
                 // Validate the filename against the template now,
                 // before FUSE spools any writes. A malformed name
-                // (e.g. `/<me>/Paid transfer/not-a-price.txt`)
+                // (e.g. `/<me>/Tokenized Transfer/not-a-price.txt`)
                 // short-circuits here rather than wasting an upload.
                 let template_impl = self.registry.find(template).ok_or(FtFsError::NotFound)?;
                 if template_impl.parse(&name).is_none() {
@@ -2513,8 +2513,8 @@ mod tests {
         let fs = make_fs(vec![]);
         let own = fs.own_pubkey().to_string();
         assert_eq!(
-            ExtPath::parse(Path::new(&format!("/{own}/Paid transfer")), &fs),
-            Some(ExtPath::OwnContractTemplateDir("Paid transfer")),
+            ExtPath::parse(Path::new(&format!("/{own}/Tokenized Transfer")), &fs),
+            Some(ExtPath::OwnContractTemplateDir("Tokenized Transfer")),
         );
     }
 
@@ -2558,7 +2558,7 @@ mod tests {
         let entries = fs.readdir(Path::new(&format!("/{own}"))).unwrap();
         let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
         assert!(names.contains(&TOKENS_DIR));
-        assert!(names.contains(&PAID_TRANSFER_DIR));
+        assert!(names.contains(&TOKENIZED_TRANSFER_DIR));
     }
 
     #[test]
@@ -2812,7 +2812,7 @@ mod tests {
             Err(FtFsError::PermissionDenied),
         ));
         // Can't rename over a contract-template folder either.
-        let to_template = format!("/{own}/{PAID_TRANSFER_DIR}");
+        let to_template = format!("/{own}/{TOKENIZED_TRANSFER_DIR}");
         assert!(matches!(
             fs.rename(path, Path::new(&to_template)),
             Err(FtFsError::PermissionDenied),
@@ -2823,7 +2823,7 @@ mod tests {
     fn drop_into_paid_transfer_mints_listing_at_root() {
         let fs = make_fs(vec![]);
         let own = fs.own_pubkey().to_string();
-        let p = format!("/{own}/{PAID_TRANSFER_DIR}/10REV-notes.txt");
+        let p = format!("/{own}/{TOKENIZED_TRANSFER_DIR}/10REV-notes.txt");
         let path = Path::new(&p);
 
         // Precondition: no listings yet; root has only the owner's folder.
@@ -2850,7 +2850,7 @@ mod tests {
         // The listing in the store carries the parsed spec and owner.
         let listing = fs.listings.get(id).expect("listing should be recorded");
         assert_eq!(listing.owner_pubkey_hex, own);
-        assert_eq!(listing.template_name, "Paid transfer");
+        assert_eq!(listing.template_name, "Tokenized Transfer");
         assert_eq!(
             listing.spec,
             ListingSpec::PaidTransfer {
@@ -2875,7 +2875,7 @@ mod tests {
         let fs = make_fs(vec![]);
         let own = fs.own_pubkey().to_string();
         // Not `<N>REV-<rest>` — reject before any writes land.
-        let p = format!("/{own}/{PAID_TRANSFER_DIR}/not-a-listing.txt");
+        let p = format!("/{own}/{TOKENIZED_TRANSFER_DIR}/not-a-listing.txt");
         assert!(matches!(
             fs.create(Path::new(&p), 0o644, 0),
             Err(FtFsError::InvalidArgument),
@@ -2915,14 +2915,14 @@ mod tests {
         // persistent files there — the mint goes straight to a uuid).
         let fs = make_fs(vec![]);
         let own = fs.own_pubkey().to_string();
-        let p = format!("/{own}/{PAID_TRANSFER_DIR}/20REV-x.txt");
+        let p = format!("/{own}/{TOKENIZED_TRANSFER_DIR}/20REV-x.txt");
         let path = Path::new(&p);
         let fh = fs.create(path, 0o644, 0).unwrap();
         fs.write(path, 0, b"", fh).unwrap();
         fs.release(path, fh).unwrap();
 
         let entries = fs
-            .readdir(Path::new(&format!("/{own}/{PAID_TRANSFER_DIR}")))
+            .readdir(Path::new(&format!("/{own}/{TOKENIZED_TRANSFER_DIR}")))
             .unwrap();
         assert!(entries.is_empty());
     }
@@ -2931,7 +2931,7 @@ mod tests {
     fn drop_persists_encrypted_blob_under_listing_channel() {
         let fs = make_fs(vec![]);
         let own = fs.own_pubkey().to_string();
-        let p = format!("/{own}/{PAID_TRANSFER_DIR}/7REV-manuscript.pdf");
+        let p = format!("/{own}/{TOKENIZED_TRANSFER_DIR}/7REV-manuscript.pdf");
         let path = Path::new(&p);
 
         let fh = fs.create(path, 0o644, 0).unwrap();
@@ -2964,7 +2964,7 @@ mod tests {
         // the uuid folder at root is the primary interface.
         let fs = make_fs(vec![]);
         let own = fs.own_pubkey().to_string();
-        let p = format!("/{own}/{PAID_TRANSFER_DIR}/3REV-receipt.txt");
+        let p = format!("/{own}/{TOKENIZED_TRANSFER_DIR}/3REV-receipt.txt");
         let path = Path::new(&p);
         let fh = fs.create(path, 0o644, 0).unwrap();
         fs.write(path, 0, b"hi", fh).unwrap();
@@ -2975,16 +2975,16 @@ mod tests {
         // No `receipt.txt` in the owner's folder — the listing is
         // the user-visible surface, not the raw blob.
         assert!(!names.contains(&"receipt.txt"));
-        // Only the fixed children (.tokens + "Paid transfer") remain.
+        // Only the fixed children (.tokens + "Tokenized Transfer") remain.
         assert!(names.contains(&TOKENS_DIR));
-        assert!(names.contains(&PAID_TRANSFER_DIR));
+        assert!(names.contains(&TOKENIZED_TRANSFER_DIR));
     }
 
     #[test]
     fn owner_can_rmdir_listing() {
         let fs = make_fs(vec![]);
         let own = fs.own_pubkey().to_string();
-        let p = format!("/{own}/{PAID_TRANSFER_DIR}/1REV-byebye.txt");
+        let p = format!("/{own}/{TOKENIZED_TRANSFER_DIR}/1REV-byebye.txt");
         let path = Path::new(&p);
         let fh = fs.create(path, 0o644, 0).unwrap();
         fs.write(path, 0, b"content", fh).unwrap();
@@ -3043,7 +3043,7 @@ mod tests {
 
         // Alice mints a listing.
         let own_a = id_a.pubkey_hex().to_string();
-        let p = format!("/{own_a}/{PAID_TRANSFER_DIR}/2REV-mine.txt");
+        let p = format!("/{own_a}/{TOKENIZED_TRANSFER_DIR}/2REV-mine.txt");
         let path = Path::new(&p);
         let fh = fs_alice.create(path, 0o644, 0).unwrap();
         fs_alice.write(path, 0, b"owned", fh).unwrap();
@@ -3125,7 +3125,7 @@ mod tests {
 
         // Alice drops → publishes her manifest.
         let own_a = id_a.pubkey_hex().to_string();
-        let p = format!("/{own_a}/{PAID_TRANSFER_DIR}/9REV-public.doc");
+        let p = format!("/{own_a}/{TOKENIZED_TRANSFER_DIR}/9REV-public.doc");
         let path = Path::new(&p);
         let fh = fs_alice.create(path, 0o644, 0).unwrap();
         fs_alice.write(path, 0, b"shared bytes", fh).unwrap();
@@ -3186,7 +3186,7 @@ mod tests {
 
         let own_a = id_a.pubkey_hex().to_string();
         let own_b = id_b.pubkey_hex().to_string();
-        let p = format!("/{own_a}/{PAID_TRANSFER_DIR}/1REV-untracked.txt");
+        let p = format!("/{own_a}/{TOKENIZED_TRANSFER_DIR}/1REV-untracked.txt");
         let path = Path::new(&p);
         let fh = fs_alice.create(path, 0o644, 0).unwrap();
         fs_alice.write(path, 0, b"x", fh).unwrap();
@@ -3237,7 +3237,7 @@ mod tests {
         // isn't surfaced as a file in her folder.
         let fs = make_fs(vec![]);
         let own = fs.own_pubkey().to_string();
-        let p = format!("/{own}/{PAID_TRANSFER_DIR}/2REV-anything.txt");
+        let p = format!("/{own}/{TOKENIZED_TRANSFER_DIR}/2REV-anything.txt");
         let path = Path::new(&p);
         let fh = fs.create(path, 0o644, 0).unwrap();
         fs.write(path, 0, b"body", fh).unwrap();
@@ -3252,7 +3252,7 @@ mod tests {
     fn listing_folder_readdir_lists_info_file() {
         let fs = make_fs(vec![]);
         let own = fs.own_pubkey().to_string();
-        let p = format!("/{own}/{PAID_TRANSFER_DIR}/4REV-x.txt");
+        let p = format!("/{own}/{TOKENIZED_TRANSFER_DIR}/4REV-x.txt");
         let path = Path::new(&p);
         let fh = fs.create(path, 0o644, 0).unwrap();
         fs.write(path, 0, b"body", fh).unwrap();
@@ -3268,7 +3268,7 @@ mod tests {
     fn info_file_round_trips_as_json() {
         let fs = make_fs(vec![]);
         let own = fs.own_pubkey().to_string();
-        let p = format!("/{own}/{PAID_TRANSFER_DIR}/42REV-report.pdf");
+        let p = format!("/{own}/{TOKENIZED_TRANSFER_DIR}/42REV-report.pdf");
         let path = Path::new(&p);
         let fh = fs.create(path, 0o644, 0).unwrap();
         fs.write(path, 0, b"body", fh).unwrap();
@@ -3286,7 +3286,7 @@ mod tests {
             .unwrap();
         let listing: Listing = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(listing.owner_pubkey_hex, own);
-        assert_eq!(listing.template_name, "Paid transfer");
+        assert_eq!(listing.template_name, "Tokenized Transfer");
         assert_eq!(
             listing.spec,
             ListingSpec::PaidTransfer {
@@ -3326,7 +3326,7 @@ mod tests {
         );
 
         let own_a = id_a.pubkey_hex().to_string();
-        let p = format!("/{own_a}/{PAID_TRANSFER_DIR}/13REV-brochure.pdf");
+        let p = format!("/{own_a}/{TOKENIZED_TRANSFER_DIR}/13REV-brochure.pdf");
         let path = Path::new(&p);
         let fh = fs_alice.create(path, 0o644, 0).unwrap();
         fs_alice.write(path, 0, b"content", fh).unwrap();
@@ -3364,7 +3364,7 @@ mod tests {
         let fs = make_fs(vec![]);
         let own = fs.own_pubkey().to_string();
         // Set up a listing so the destination resolves.
-        let p = format!("/{own}/{PAID_TRANSFER_DIR}/5REV-x.txt");
+        let p = format!("/{own}/{TOKENIZED_TRANSFER_DIR}/5REV-x.txt");
         let path = Path::new(&p);
         let fh = fs.create(path, 0o644, 0).unwrap();
         // Must write non-empty bytes to trigger the mint — empty-
@@ -3668,7 +3668,7 @@ mod tests {
                 listings,
             );
             let own = identity.pubkey_hex().to_string();
-            let p = format!("/{own}/{PAID_TRANSFER_DIR}/4REV-across-restart.txt");
+            let p = format!("/{own}/{TOKENIZED_TRANSFER_DIR}/4REV-across-restart.txt");
             let path = Path::new(&p);
             let fh = fs.create(path, 0o644, 0).unwrap();
             fs.write(path, 0, b"survive me", fh).unwrap();
@@ -3986,7 +3986,7 @@ mod tests {
         let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
         assert!(names.contains(&"secret.md"));
         assert!(names.contains(&TOKENS_DIR));
-        assert!(names.contains(&PAID_TRANSFER_DIR));
+        assert!(names.contains(&TOKENIZED_TRANSFER_DIR));
     }
 
     #[test]
