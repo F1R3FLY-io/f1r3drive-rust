@@ -45,27 +45,28 @@ use crate::extension_fs::PUBKEY_HEX_LEN;
 ///    reads return a protobuf `Par` carrying the raw bytes
 ///    (~1× + framing).
 /// 2. **Per-deploy phlo budget**. Each byte in the Rholang-term
-///    literal consumes phlo at parse time. The server caps per-
-///    deploy phlo at 20 M (`WRITE_PHLO_LIMIT`); ≥ 1 MiB chunks
-///    still exhaust mid-execution with "Computation ran out of
-///    phlogistons."
+///    literal consumes phlo at parse time. The server's protocol-7
+///    per-deploy demand cap (derived from block-record bytes +
+///    envelope overhead in
+///    `casper::v6::resource_policy::DEFAULT_DEMAND_CAP`) is
+///    5_845_811 at current defaults; anything larger is rejected
+///    at admission with `ServiceError("Phlo limit … is greater
+///    than maximum limit 5845811")`. Even inside that cap, a chunk
+///    bigger than what the Rholang parse+exec can digest exhausts
+///    mid-execution with "Computation ran out of phlogistons."
 ///
-/// 256 KiB is empirically the largest chunk that executes inside
-/// the server's 20 M-phlo per-deploy cap: Rholang parse cost + the
-/// write-stream `next` dispatch burns phlo roughly proportionally to
-/// term size, and ≥ 1 MiB chunks exhaust mid-execution with
-/// "Computation ran out of phlogistons." A 10 MiB blob needs ~40
-/// round-trips; on a standalone shard with auto-propose at
-/// ~0.2 s/block, that's ~8 s end-to-end per 10 MiB.
-const CHUNK_BYTES: usize = 256 * 1024;
+/// 64 KiB chunks at `WRITE_PHLO_LIMIT = 5_000_000` fit under the
+/// cap with meaningful headroom. The ratio tracks the pre-ca-release
+/// shape of this setting (256 KiB fit under 20 M); scaling by 4×
+/// in both directions keeps the per-chunk cost margin similar.
+const CHUNK_BYTES: usize = 64 * 1024;
 
 /// Phlo limit for `dir_write_file_at` / `dir_create_file` /
-/// `dir_remove_file` deploys. The stock `DEFAULT_PHLO_LIMIT = 10 M`
-/// exhausts mid-execution when the Rholang term carries a multi-MiB
-/// `ByteArray` literal. The server caps per-deploy phlo at 20 M
-/// (rejects anything higher with `ServiceError("Phlo limit … is
-/// greater than maximum limit 20000000.")`), so we max it out.
-const WRITE_PHLO_LIMIT: i64 = 20_000_000;
+/// `dir_remove_file` deploys. Under the shard's protocol-7 per-deploy
+/// demand cap (5_845_811 at current defaults). 5 M leaves ~14%
+/// headroom above the minimum needed for a 64 KiB chunk's Rholang
+/// parse + write-stream dispatch.
+const WRITE_PHLO_LIMIT: i64 = 5_000_000;
 
 /// Fs-agent-backed [`BlobStore`].
 pub struct ChainBlobStore {

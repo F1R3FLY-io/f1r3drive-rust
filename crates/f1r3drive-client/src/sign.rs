@@ -60,10 +60,14 @@ fn phlo_price_to_bytes(phlo_price: i64) -> bytes::Bytes {
 /// doesn't burn tokens needlessly.
 const DEFAULT_PHLO_PRICE: i64 = 1;
 
-/// Default phlo limit. Big enough to execute any Fs-agent op we emit
-/// without tripping out-of-phlo mid-reduction; small enough to be a
-/// cheap bound.
-const DEFAULT_PHLO_LIMIT: i64 = 10_000_000;
+/// Default phlo limit. Capped under the shard's protocol-7 per-deploy
+/// demand cap (derived from block-record bytes + envelope overhead
+/// in `casper::v6::resource_policy::DEFAULT_DEMAND_CAP`, which is
+/// 5_845_811 at the current defaults). Anything higher gets rejected
+/// at admission with `ServiceError("Phlo limit N is greater than
+/// maximum limit 5845811")`. 5 M leaves headroom while still covering
+/// every Fs-agent op's actual cost.
+const DEFAULT_PHLO_LIMIT: i64 = 5_000_000;
 
 /// Builder-style helper that holds the raw fields of a user deploy and
 /// knows how to sign them into a legacy single-sig `DeployDataProto`.
@@ -206,7 +210,7 @@ mod tests {
             expiration_timestamp: None,
             language: "rholang".to_string(),
             phlo_price: 1,
-            phlo_limit: 10_000_000,
+            phlo_limit: 5_000_000,
         };
         let signed = unsigned.sign(&key).unwrap();
 
