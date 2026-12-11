@@ -208,7 +208,7 @@ struct Args {
     /// (`--mount-mode=extension` only) Route paid-transfer mint /
     /// rmdir / purchase deploys through the on-chain Rholang factory.
     /// Requires `--key-file` / `--private-key`. Without this flag,
-    /// drops into `/<me>/Paid transfer/` store a SELF envelope
+    /// drops into `/<me>/Tokenized Transfer/` store a SELF envelope
     /// locally (slice-8 behavior) and token-drop renames return
     /// `NotSupported` — on-chain settlement is opt-in.
     #[arg(long)]

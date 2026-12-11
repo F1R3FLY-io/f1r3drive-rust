@@ -13,7 +13,7 @@
 //!
 //! ```text
 //! /<my-pubkey>/
-//!   ├── Paid transfer/         fixed-name template subfolder
+//!   ├── Tokenized Transfer/    fixed-name template subfolder
 //!   │   └── (drop file here)   → create+write+release triggers
 //!   │                            ListingStore::mint for the parsed spec
 //!   └── ...
@@ -56,7 +56,7 @@ pub struct PaidTransferTemplate;
 
 impl ContractTemplate for PaidTransferTemplate {
     fn name(&self) -> &'static str {
-        "Paid transfer"
+        "Tokenized Transfer"
     }
 
     fn parse(&self, filename: &str) -> Option<ListingSpec> {
@@ -195,9 +195,9 @@ mod tests {
     #[test]
     fn registry_default_has_paid_transfer() {
         let r = ContractRegistry::new();
-        assert!(r.find("Paid transfer").is_some());
+        assert!(r.find("Tokenized Transfer").is_some());
         let names: Vec<&str> = r.names().collect();
-        assert_eq!(names, vec!["Paid transfer"]);
+        assert_eq!(names, vec!["Tokenized Transfer"]);
     }
 
     #[test]

@@ -56,7 +56,7 @@ fn own_folder_contains_tokens_and_paid_transfer() {
         .collect();
     assert!(entries.contains(&".tokens".to_string()), "{entries:?}");
     assert!(
-        entries.contains(&"Paid transfer".to_string()),
+        entries.contains(&"Tokenized Transfer".to_string()),
         "{entries:?}"
     );
 }
@@ -147,8 +147,10 @@ fn drop_into_paid_transfer_mints_listing_visible_at_root() {
     let fx = common::DaemonFixture::spawn_extension();
     skip_if_tcc_blocked!(&fx);
 
-    let drop_path = own_folder(&fx).join("Paid transfer").join("10REV-doc.txt");
-    fs::write(&drop_path, b"for sale").expect("drop into Paid transfer");
+    let drop_path = own_folder(&fx)
+        .join("Tokenized Transfer")
+        .join("10REV-doc.txt");
+    fs::write(&drop_path, b"for sale").expect("drop into Tokenized Transfer");
 
     // Root readdir should now include a 32-char hex listing folder
     // next to the owner's pubkey folder.
@@ -185,8 +187,10 @@ fn owner_can_rmdir_their_own_listing() {
     skip_if_tcc_blocked!(&fx);
 
     // Mint a listing.
-    let drop_path = own_folder(&fx).join("Paid transfer").join("5REV-draft.txt");
-    fs::write(&drop_path, b"wip").expect("drop into Paid transfer");
+    let drop_path = own_folder(&fx)
+        .join("Tokenized Transfer")
+        .join("5REV-draft.txt");
+    fs::write(&drop_path, b"wip").expect("drop into Tokenized Transfer");
 
     let own = fx.own_pubkey_hex();
     let id = fs::read_dir(&fx.mountpoint)

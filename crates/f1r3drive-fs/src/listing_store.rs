@@ -173,7 +173,7 @@ mod tests {
     fn sample_listing() -> Listing {
         Listing {
             owner_pubkey_hex: "04".to_string() + &"ab".repeat(64),
-            template_name: "Paid transfer".into(),
+            template_name: "Tokenized Transfer".into(),
             spec: ListingSpec::PaidTransfer {
                 price: 42,
                 filename: "sold.pdf".into(),

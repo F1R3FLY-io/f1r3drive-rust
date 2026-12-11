@@ -180,7 +180,7 @@ To unmount, SIGINT the daemon or `umount /tmp/f1r3mnt`.
 
 The newest surface. Mounts a per-user tree of encrypted files
 addressed by secp256k1 public key, with a plug-in registry for
-"contract folders" — v0.1 ships one: *Paid transfer*.
+"contract folders" — v0.1 ships one: *Tokenized Transfer*.
 
 ```shell
 # No key file needed — identity is self-provisioned at
@@ -198,7 +198,7 @@ The mount looks like:
 /tmp/ext/
 ├── <my-pubkey-130hex>/                   my own folder (read + write)
 │   ├── .tokens/<denom>-REV.<i>.token     bills (balance view)
-│   ├── Paid transfer/                    factory folder
+│   ├── Tokenized Transfer/               factory folder
 │   └── <plaintext-filenames>             encrypted blobs
 ├── <other-pubkey-130hex>/                tracked peers (empty readdir)
 └── <uuid-of-listing>/                    minted listings
@@ -209,7 +209,7 @@ Workflow:
 
 ```shell
 # Alice drops a file she wants to sell for 10 REV:
-echo "the manuscript" > "/tmp/ext/<my-pubkey>/Paid transfer/10REV-manuscript.txt"
+echo "the manuscript" > "/tmp/ext/<my-pubkey>/Tokenized Transfer/10REV-manuscript.txt"
 # → a new /<uuid> folder appears at root, encrypted copy stored
 # → inspect via `cat /tmp/ext/<uuid>/.info`
 
