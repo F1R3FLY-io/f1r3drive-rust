@@ -14,7 +14,7 @@
 //!   `rmdir /<listing-uuid>/` on the mount surface.
 //!
 //! The canonical Rholang source for the factory lives in
-//! `../rholang/paid_transfer_factory.rho`; this module embeds it via
+//! `../rholang/tokenized_transfer_factory.rho`; this module embeds it via
 //! `include_str!` and substitutes placeholders at build time.
 //!
 //! All three snippets land their reply on `*return` (first unforgeable
@@ -40,21 +40,21 @@ use crate::snippet::Snippet;
 /// `{OWNER_REV}`, `{OWNER_DEPLOYER_ID}`, `{PRICE}`,
 /// `{BLOB_PREFIX}`, `{BLOB_CHANNEL}`, `{K_LISTING}`,
 /// `{MINT_REPLY_CHANNEL}`.
-const FACTORY_RHO: &str = include_str!("../rholang/paid_transfer_factory.rho");
+const FACTORY_RHO: &str = include_str!("../rholang/tokenized_transfer_factory.rho");
 
 /// Prefix for the per-deploy observation channel the mint snippet
 /// emits its URI on. Signed deploys retrieve via `get_data_at_name`
 /// against `GString("<prefix><nonce>")`. Each deploy picks its own
 /// nonce so concurrent tests don't collide.
-pub const PAID_TRANSFER_MINT_REPLY_PREFIX: &str = "paid_transfer:mint-reply:";
+pub const TOKENIZED_TRANSFER_MINT_REPLY_PREFIX: &str = "tokenized_transfer:mint-reply:";
 
 /// Prefix for the per-deploy observation channel the `rmdir` snippet
 /// emits the factory reply on. Same shape as the mint-reply prefix.
-pub const PAID_TRANSFER_RMDIR_REPLY_PREFIX: &str = "paid_transfer:rmdir-reply:";
+pub const TOKENIZED_TRANSFER_RMDIR_REPLY_PREFIX: &str = "tokenized_transfer:rmdir-reply:";
 
 /// Build the mint deploy snippet. Alice signs + deploys this; the
 /// deploy's return channel yields `[true, listingUri]`, and the
-/// same reply fans out to `@"paid_transfer:mint-reply:<reply_nonce>"`
+/// same reply fans out to `@"tokenized_transfer:mint-reply:<reply_nonce>"`
 /// so signed callers can retrieve the URI via `get_data_at_name`.
 ///
 /// `owner_rev` is Alice's base58 REV address (not pubkey hex — the
@@ -70,7 +70,7 @@ pub const PAID_TRANSFER_RMDIR_REPLY_PREFIX: &str = "paid_transfer:rmdir-reply:";
 /// to validated buyers so their daemon can decrypt the ciphertext
 /// after fetching it. `reply_nonce` must be unique per deploy for
 /// signed callers to find their own URI.
-pub fn paid_transfer_mint(
+pub fn tokenized_transfer_mint(
     owner_rev: &str,
     price: u64,
     blob_prefix: &str,
@@ -78,7 +78,7 @@ pub fn paid_transfer_mint(
     k_listing: &[u8],
     reply_nonce: &str,
 ) -> Snippet {
-    let reply_channel = format!("{PAID_TRANSFER_MINT_REPLY_PREFIX}{reply_nonce}");
+    let reply_channel = format!("{TOKENIZED_TRANSFER_MINT_REPLY_PREFIX}{reply_nonce}");
     let body = FACTORY_RHO
         .replace("{OWNER_REV}", &rho_string(owner_rev))
         .replace("{OWNER_DEPLOYER_ID}", "*deployerIdAtMint")
@@ -108,7 +108,7 @@ pub fn paid_transfer_mint(
 /// factory derives his auth key from the current deploy's
 /// `deployerId`, so Bob must sign this deploy with the key matching
 /// that address.
-pub fn paid_transfer_purchase(
+pub fn tokenized_transfer_purchase(
     listing_uri: &str,
     buyer_rev: &str,
     escrow_address: &str,
@@ -117,7 +117,7 @@ pub fn paid_transfer_purchase(
     // Composite: Bob's deploy transfers `price` REV from his vault
     // to the factory-owned escrow address IN HIS OWN SCOPE
     // (deployerAuthKey resolves correctly here — see
-    // `feedback_paid_transfer_authkey_ocap` for why forwarding
+    // `feedback_tokenized_transfer_authkey_ocap` for why forwarding
     // through the factory doesn't work), then calls
     // `factory!("release", buyer_rev, ...)` which verifies the
     // escrow balance covers `price`, drains `price` out of escrow
@@ -175,7 +175,7 @@ pub fn paid_transfer_purchase(
 /// factory's `release` reply via `get_data_at_name` with a
 /// matching `GString` Par after the block proposes. Each call
 /// picks its own nonce so concurrent purchases don't collide.
-pub const PAID_TRANSFER_REPLY_PREFIX: &str = "paid_transfer:reply:";
+pub const TOKENIZED_TRANSFER_REPLY_PREFIX: &str = "tokenized_transfer:reply:";
 
 /// Build the rmdir deploy snippet — the on-chain half of
 /// `rmdir /<listing-uuid>/` on the mount surface. Alice signs +
@@ -184,11 +184,11 @@ pub const PAID_TRANSFER_REPLY_PREFIX: &str = "paid_transfer:reply:";
 /// `[false, "FSERR_PERM", ...]` if the caller isn't the owner.
 ///
 /// Fans the reply out to both `*return` (exploratory) and
-/// `@"paid_transfer:rmdir-reply:<reply_nonce>"` (signed, retrievable
+/// `@"tokenized_transfer:rmdir-reply:<reply_nonce>"` (signed, retrievable
 /// via `get_data_at_name`). The nonce must be unique per deploy so
 /// concurrent tests can't collide on observation channels.
-pub fn paid_transfer_rmdir(listing_uri: &str, reply_nonce: &str) -> Snippet {
-    let reply_channel = format!("{PAID_TRANSFER_RMDIR_REPLY_PREFIX}{reply_nonce}");
+pub fn tokenized_transfer_rmdir(listing_uri: &str, reply_nonce: &str) -> Snippet {
+    let reply_channel = format!("{TOKENIZED_TRANSFER_RMDIR_REPLY_PREFIX}{reply_nonce}");
     // Capture the caller's deployer identity in this deploy's own
     // context and pass it to the factory as the `args` parameter.
     // Reading `rho:system:deployerId` inside the stored factory
@@ -234,47 +234,48 @@ pub struct MintReplyPayload {
     pub escrow_address: String,
 }
 
-/// Decode a `paid_transfer_mint` reply. Expects
+/// Decode a `tokenized_transfer_mint` reply. Expects
 /// `[true, listingUri, escrowAddress]` on success where
 /// `listingUri` is a `GUri`-typed Par (the Rholang registry returns
 /// URIs, not strings) and `escrowAddress` is a `GString`-typed Par
 /// (base58 REV address). Converts the error-case
-/// `[false, code, msg]` into [`PaidTransferError::Agent`].
-pub fn decode_mint_reply(reply: FsReply) -> Result<MintReplyPayload, PaidTransferError> {
+/// `[false, code, msg]` into [`TokenizedTransferError::Agent`].
+pub fn decode_mint_reply(reply: FsReply) -> Result<MintReplyPayload, TokenizedTransferError> {
     match reply {
         FsReply::Ok { payload } => {
             if payload.len() < 2 {
-                return Err(PaidTransferError::MalformedPayload);
+                return Err(TokenizedTransferError::MalformedPayload);
             }
-            let listing_uri = par_as_uri(&payload[0]).ok_or(PaidTransferError::MalformedPayload)?;
+            let listing_uri =
+                par_as_uri(&payload[0]).ok_or(TokenizedTransferError::MalformedPayload)?;
             let escrow_address =
-                par_as_string(&payload[1]).ok_or(PaidTransferError::MalformedPayload)?;
+                par_as_string(&payload[1]).ok_or(TokenizedTransferError::MalformedPayload)?;
             Ok(MintReplyPayload {
                 listing_uri,
                 escrow_address,
             })
         }
-        FsReply::Err(e) => Err(PaidTransferError::Agent(e)),
+        FsReply::Err(e) => Err(TokenizedTransferError::Agent(e)),
     }
 }
 
-/// Decode a `paid_transfer_purchase` reply. Expects
+/// Decode a `tokenized_transfer_purchase` reply. Expects
 /// `[true, blobPrefix_str, blobChannel_str, kListing_bytes]`. The
 /// caller's daemon fetches the ciphertext from the Fs-agent bundle
 /// at `(blobPrefix, blobChannel)`, decrypts with `kListing`, and
 /// re-wraps as a RECV under the buyer's own prefix.
-pub fn decode_purchase_reply(reply: FsReply) -> Result<PurchasePayload, PaidTransferError> {
+pub fn decode_purchase_reply(reply: FsReply) -> Result<PurchasePayload, TokenizedTransferError> {
     match reply {
         FsReply::Ok { payload } => {
             if payload.len() < 3 {
-                return Err(PaidTransferError::MalformedPayload);
+                return Err(TokenizedTransferError::MalformedPayload);
             }
             let blob_prefix =
-                par_as_string(&payload[0]).ok_or(PaidTransferError::MalformedPayload)?;
+                par_as_string(&payload[0]).ok_or(TokenizedTransferError::MalformedPayload)?;
             let blob_channel =
-                par_as_string(&payload[1]).ok_or(PaidTransferError::MalformedPayload)?;
+                par_as_string(&payload[1]).ok_or(TokenizedTransferError::MalformedPayload)?;
             let k_listing = par_as_bytes(&payload[2])
-                .ok_or(PaidTransferError::MalformedPayload)?
+                .ok_or(TokenizedTransferError::MalformedPayload)?
                 .to_vec();
             Ok(PurchasePayload {
                 blob_prefix,
@@ -282,15 +283,15 @@ pub fn decode_purchase_reply(reply: FsReply) -> Result<PurchasePayload, PaidTran
                 k_listing,
             })
         }
-        FsReply::Err(e) => Err(PaidTransferError::Agent(e)),
+        FsReply::Err(e) => Err(TokenizedTransferError::Agent(e)),
     }
 }
 
-/// Decode a `paid_transfer_rmdir` reply. Expects `[true]`.
-pub fn decode_rmdir_reply(reply: FsReply) -> Result<(), PaidTransferError> {
+/// Decode a `tokenized_transfer_rmdir` reply. Expects `[true]`.
+pub fn decode_rmdir_reply(reply: FsReply) -> Result<(), TokenizedTransferError> {
     match reply {
         FsReply::Ok { .. } => Ok(()),
-        FsReply::Err(e) => Err(PaidTransferError::Agent(e)),
+        FsReply::Err(e) => Err(TokenizedTransferError::Agent(e)),
     }
 }
 
@@ -306,7 +307,7 @@ pub struct PurchasePayload {
 }
 
 #[derive(Debug, Error)]
-pub enum PaidTransferError {
+pub enum TokenizedTransferError {
     #[error("factory reply didn't match the expected payload shape")]
     MalformedPayload,
     #[error("factory returned {0}")]
@@ -356,21 +357,21 @@ mod tests {
 
     #[test]
     fn mint_embeds_factory_contract() {
-        let s = paid_transfer_mint(SAMPLE_REV, 100, "0401aa", "listing-uuid-0", b"key32", "n");
+        let s = tokenized_transfer_mint(SAMPLE_REV, 100, "0401aa", "listing-uuid-0", b"key32", "n");
         let term = s.term();
         // The factory source should be substituted in.
         assert!(term.contains("contract factory("));
         // Methods on the factory. "purchase" was renamed to
         // "release" when the authKey-forwarding wall forced the
         // escrow-based redesign (see
-        // feedback_paid_transfer_authkey_ocap).
+        // feedback_tokenized_transfer_authkey_ocap).
         assert!(term.contains("\"release\""));
         assert!(term.contains("\"rmdir\""));
     }
 
     #[test]
     fn mint_substitutes_price_as_literal_int() {
-        let s = paid_transfer_mint(SAMPLE_REV, 42, "0401aa", "listing-uuid-0", b"key32", "n");
+        let s = tokenized_transfer_mint(SAMPLE_REV, 42, "0401aa", "listing-uuid-0", b"key32", "n");
         let term = s.term();
         // Price appears as a bare int (no quoting), owner_rev as string.
         assert!(term.contains("42"));
@@ -379,7 +380,7 @@ mod tests {
 
     #[test]
     fn mint_substitutes_locator_as_strings_and_k_as_hex_slice() {
-        let s = paid_transfer_mint(SAMPLE_REV, 1, "040100", "listing-01", &[0xca, 0xfe], "n");
+        let s = tokenized_transfer_mint(SAMPLE_REV, 1, "040100", "listing-01", &[0xca, 0xfe], "n");
         let term = s.term();
         // blob_prefix + blob_channel appear as Rholang string literals.
         assert!(term.contains("\"040100\""));
@@ -390,7 +391,7 @@ mod tests {
 
     #[test]
     fn mint_captures_owner_deployer_id_at_execution() {
-        let s = paid_transfer_mint(SAMPLE_REV, 1, "prefix", "channel", b"y", "n");
+        let s = tokenized_transfer_mint(SAMPLE_REV, 1, "prefix", "channel", b"y", "n");
         let term = s.term();
         // Outer wrapper binds a fresh `deployerIdAtMint` channel.
         assert!(term.contains("new deployerIdAtMint(`rho:system:deployerId`)"));
@@ -403,7 +404,7 @@ mod tests {
         // The outer wrapper's first name is `deployerIdAtMint`, so
         // the factory's own `new return, ...` becomes the second-level
         // frame. Verify both wrappers are present.
-        let s = paid_transfer_mint(SAMPLE_REV, 1, "prefix", "channel", b"y", "n");
+        let s = tokenized_transfer_mint(SAMPLE_REV, 1, "prefix", "channel", b"y", "n");
         let term = s.term();
         assert!(term.contains("new deployerIdAtMint"));
         assert!(term.contains("new return,"));
@@ -413,7 +414,7 @@ mod tests {
 
     #[test]
     fn purchase_looks_up_listing_uri_and_system_vault() {
-        let s = paid_transfer_purchase(SAMPLE_URI, SAMPLE_REV, SAMPLE_ESCROW, 50);
+        let s = tokenized_transfer_purchase(SAMPLE_URI, SAMPLE_REV, SAMPLE_ESCROW, 50);
         let term = s.term();
         assert!(term.contains("`rho:registry:lookup`"));
         assert!(term.contains("rl!(`rho:vault:system`"));
@@ -422,7 +423,7 @@ mod tests {
 
     #[test]
     fn purchase_resolves_authkey_in_buyer_scope() {
-        let s = paid_transfer_purchase(SAMPLE_URI, SAMPLE_REV, SAMPLE_ESCROW, 50);
+        let s = tokenized_transfer_purchase(SAMPLE_URI, SAMPLE_REV, SAMPLE_ESCROW, 50);
         let term = s.term();
         // Buyer's deploy news `deployerId` and asks SystemVault for
         // the matching authKey — the critical "in-scope" bit that
@@ -433,7 +434,7 @@ mod tests {
 
     #[test]
     fn purchase_transfers_price_to_escrow_before_release() {
-        let s = paid_transfer_purchase(SAMPLE_URI, SAMPLE_REV, SAMPLE_ESCROW, 99);
+        let s = tokenized_transfer_purchase(SAMPLE_URI, SAMPLE_REV, SAMPLE_ESCROW, 99);
         let term = s.term();
         // The buyer's vault is debited `price` into the escrow
         // address FIRST; only on txResult=(true, _) is the factory's
@@ -446,7 +447,7 @@ mod tests {
 
     #[test]
     fn purchase_bails_on_transfer_failure() {
-        let s = paid_transfer_purchase(SAMPLE_URI, SAMPLE_REV, SAMPLE_ESCROW, 1);
+        let s = tokenized_transfer_purchase(SAMPLE_URI, SAMPLE_REV, SAMPLE_ESCROW, 1);
         let term = s.term();
         // A failed buyerVault.transfer must NOT invoke release.
         // The snippet routes a (false, msg) tx into
@@ -456,7 +457,7 @@ mod tests {
 
     #[test]
     fn rmdir_targets_the_rmdir_method() {
-        let s = paid_transfer_rmdir(SAMPLE_URI, "n");
+        let s = tokenized_transfer_rmdir(SAMPLE_URI, "n");
         let term = s.term();
         assert!(term.contains("@factory!(\"rmdir\""));
         assert!(term.contains(&format!("rl!(`{SAMPLE_URI}`")));
@@ -467,14 +468,14 @@ mod tests {
         // Defensive: the URI format shouldn't contain backticks, but
         // if it ever did, we'd break the surrounding literal. Strip
         // defensively.
-        let s = paid_transfer_purchase("rho:id:evil`backtick", SAMPLE_REV, SAMPLE_ESCROW, 1);
+        let s = tokenized_transfer_purchase("rho:id:evil`backtick", SAMPLE_REV, SAMPLE_ESCROW, 1);
         assert!(!s.term().contains("evil`backtick"));
         assert!(s.term().contains("evilbacktick"));
     }
 
     #[test]
     fn purchase_has_return_as_first_unforgeable() {
-        let s = paid_transfer_purchase(SAMPLE_URI, SAMPLE_REV, SAMPLE_ESCROW, 1);
+        let s = tokenized_transfer_purchase(SAMPLE_URI, SAMPLE_REV, SAMPLE_ESCROW, 1);
         let term = s.term();
         // `new return, rl(...), ... in { ... }` — return is first.
         let i_new = term.find("new return,").expect("return must be first");
@@ -484,7 +485,7 @@ mod tests {
 
     #[test]
     fn rmdir_has_return_as_first_unforgeable() {
-        let s = paid_transfer_rmdir(SAMPLE_URI, "n");
+        let s = tokenized_transfer_rmdir(SAMPLE_URI, "n");
         let term = s.term();
         let i_new = term.find("new return,").expect("return must be first");
         assert!(!term[..i_new].contains("new "));
@@ -492,7 +493,7 @@ mod tests {
 
     #[test]
     fn empty_k_listing_still_renders_a_valid_byte_literal() {
-        let s = paid_transfer_mint(SAMPLE_REV, 1, "", "", b"", "n");
+        let s = tokenized_transfer_mint(SAMPLE_REV, 1, "", "", b"", "n");
         let term = s.term();
         assert!(term.contains("\"\".hexToBytes()"));
     }
@@ -556,7 +557,7 @@ mod tests {
         };
         assert!(matches!(
             decode_mint_reply(ok),
-            Err(PaidTransferError::MalformedPayload)
+            Err(TokenizedTransferError::MalformedPayload)
         ));
     }
 
@@ -571,7 +572,7 @@ mod tests {
         };
         assert!(matches!(
             decode_mint_reply(ok),
-            Err(PaidTransferError::MalformedPayload)
+            Err(TokenizedTransferError::MalformedPayload)
         ));
     }
 
@@ -583,7 +584,7 @@ mod tests {
         });
         assert!(matches!(
             decode_mint_reply(err),
-            Err(PaidTransferError::Agent(_))
+            Err(TokenizedTransferError::Agent(_))
         ));
     }
 
@@ -592,7 +593,7 @@ mod tests {
         let ok = FsReply::Ok { payload: vec![] };
         assert!(matches!(
             decode_mint_reply(ok),
-            Err(PaidTransferError::MalformedPayload)
+            Err(TokenizedTransferError::MalformedPayload)
         ));
     }
 
@@ -618,7 +619,7 @@ mod tests {
         };
         assert!(matches!(
             decode_purchase_reply(ok),
-            Err(PaidTransferError::MalformedPayload)
+            Err(TokenizedTransferError::MalformedPayload)
         ));
     }
 
@@ -635,7 +636,7 @@ mod tests {
             message: "only owner".into(),
         });
         match decode_rmdir_reply(err) {
-            Err(PaidTransferError::Agent(e)) => assert_eq!(e.code, "FSERR_PERM"),
+            Err(TokenizedTransferError::Agent(e)) => assert_eq!(e.code, "FSERR_PERM"),
             other => panic!("unexpected: {other:?}"),
         }
     }

@@ -174,7 +174,7 @@ mod tests {
         Listing {
             owner_pubkey_hex: "04".to_string() + &"ab".repeat(64),
             template_name: "Tokenized Transfer".into(),
-            spec: ListingSpec::PaidTransfer {
+            spec: ListingSpec::TokenizedTransfer {
                 price: 42,
                 filename: "sold.pdf".into(),
             },
