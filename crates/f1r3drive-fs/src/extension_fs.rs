@@ -459,9 +459,35 @@ impl ExtensionFs {
     /// `/<listing-uuid>/` folders, not as regular files inside the
     /// owner's folder.
     fn list_own_entries(&self) -> FtFsResult<Vec<(String, String)>> {
-        let channels = self.blobs.list(self.own_pubkey()).map_err(blob_to_errno)?;
         let listing_channels: std::collections::HashSet<String> =
             self.listings.ids().into_iter().collect();
+        // Try to list channels on-chain. If the shard's
+        // `dir_entries` exploratory comes back with empty pars
+        // (observed during a write burst — the shard's reader
+        // intermittently returns NoReply while writes propagate),
+        // fall through to the warm filename cache instead of
+        // erroring. Readdir during a Finder drag must NOT return
+        // EIO or the whole copy aborts. Stale-but-non-erroring is
+        // the right failure mode.
+        let channels = match self.blobs.list(self.own_pubkey()) {
+            Ok(ch) => Some(ch),
+            Err(e) => {
+                warn!(err = ?e, "blobs.list failed; serving own-folder readdir from warm filename cache");
+                None
+            }
+        };
+        if channels.is_none() {
+            let cache = self.channel_to_filename.read().unwrap();
+            let out: Vec<(String, String)> = cache
+                .iter()
+                .filter(|(ch, _)| {
+                    ch.as_str() != LISTINGS_MANIFEST_CHANNEL && !listing_channels.contains(*ch)
+                })
+                .map(|(ch, name)| (name.clone(), ch.clone()))
+                .collect();
+            return Ok(out);
+        }
+        let channels = channels.unwrap();
         let mut out = Vec::with_capacity(channels.len());
         let mut misses: Vec<String> = Vec::new();
         {
@@ -3719,6 +3745,84 @@ mod tests {
                 .values()
                 .any(|n| n == "gone.txt"),
             "unlink must drop the cache entry so a later read-by-filename doesn't resolve a deleted blob"
+        );
+    }
+
+    #[test]
+    fn readdir_falls_back_to_filename_cache_when_blob_list_fails() {
+        // Regression for the Finder-drag flake: while a write
+        // burst is in flight, the shard's exploratory `dir_entries`
+        // intermittently returns empty pars and our `blobs.list`
+        // bubbles that as `BlobError`. If `list_own_entries`
+        // propagates the error, readdir returns EIO and Finder
+        // aborts the whole copy. The fix: fall through to the
+        // warm filename cache so readdir stays authoritative on
+        // whatever the daemon knows locally.
+        use crate::blob_store::{BlobError, BlobResult, BlobStore, InMemoryBlobStore};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct ListFlaking {
+            inner: InMemoryBlobStore,
+            fail_list: AtomicBool,
+        }
+        impl BlobStore for ListFlaking {
+            fn put(&self, prefix: &str, ch: &str, b: &[u8]) -> BlobResult<()> {
+                self.inner.put(prefix, ch, b)
+            }
+            fn get(&self, prefix: &str, ch: &str) -> BlobResult<Option<Vec<u8>>> {
+                self.inner.get(prefix, ch)
+            }
+            fn list(&self, prefix: &str) -> BlobResult<Vec<String>> {
+                if self.fail_list.load(Ordering::SeqCst) {
+                    Err(BlobError::Backend("simulated shard NoReply".to_string()))
+                } else {
+                    self.inner.list(prefix)
+                }
+            }
+            fn delete(&self, prefix: &str, ch: &str) -> BlobResult<()> {
+                self.inner.delete(prefix, ch)
+            }
+            fn known_prefixes(&self) -> BlobResult<Vec<String>> {
+                self.inner.known_prefixes()
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let identity = Arc::new(Identity::load_or_create(tmp.path()).unwrap());
+        let flaking = Arc::new(ListFlaking {
+            inner: InMemoryBlobStore::new(),
+            fail_list: AtomicBool::new(false),
+        });
+        let keystore = Arc::new(Keystore::open(tmp.path()).unwrap());
+        let fs = ExtensionFs::new(
+            Arc::clone(&identity),
+            vec![],
+            ExtensionFsConfig::default(),
+            Arc::clone(&flaking) as Arc<dyn BlobStore>,
+            keystore,
+        );
+        std::mem::forget(tmp);
+
+        // Write a file through the normal path so the filename
+        // cache gets warmed.
+        let own = fs.own_pubkey().to_string();
+        let p = format!("/{own}/flaky.txt");
+        let path = Path::new(&p);
+        let fh = fs.create(path, 0o644, 0).unwrap();
+        fs.write(path, 0, b"content", fh).unwrap();
+        fs.release(path, fh).unwrap();
+        fs.drain_pending_flushes();
+
+        // Now simulate the write-burst flake: blobs.list errors.
+        flaking.fail_list.store(true, Ordering::SeqCst);
+
+        // readdir must NOT return EIO — it must return whatever
+        // the cache knows, which is this one file.
+        let entries = fs.readdir(Path::new(&format!("/{own}"))).unwrap();
+        let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert!(
+            names.contains(&"flaky.txt"),
+            "readdir during blobs.list failure must still surface cached entries; got {names:?}"
         );
     }
 
