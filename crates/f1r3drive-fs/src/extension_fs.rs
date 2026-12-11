@@ -459,9 +459,35 @@ impl ExtensionFs {
     /// `/<listing-uuid>/` folders, not as regular files inside the
     /// owner's folder.
     fn list_own_entries(&self) -> FtFsResult<Vec<(String, String)>> {
-        let channels = self.blobs.list(self.own_pubkey()).map_err(blob_to_errno)?;
         let listing_channels: std::collections::HashSet<String> =
             self.listings.ids().into_iter().collect();
+        // Try to list channels on-chain. If the shard's
+        // `dir_entries` exploratory comes back with empty pars
+        // (observed during a write burst — the shard's reader
+        // intermittently returns NoReply while writes propagate),
+        // fall through to the warm filename cache instead of
+        // erroring. Readdir during a Finder drag must NOT return
+        // EIO or the whole copy aborts. Stale-but-non-erroring is
+        // the right failure mode.
+        let channels = match self.blobs.list(self.own_pubkey()) {
+            Ok(ch) => Some(ch),
+            Err(e) => {
+                warn!(err = ?e, "blobs.list failed; serving own-folder readdir from warm filename cache");
+                None
+            }
+        };
+        if channels.is_none() {
+            let cache = self.channel_to_filename.read().unwrap();
+            let out: Vec<(String, String)> = cache
+                .iter()
+                .filter(|(ch, _)| {
+                    ch.as_str() != LISTINGS_MANIFEST_CHANNEL && !listing_channels.contains(*ch)
+                })
+                .map(|(ch, name)| (name.clone(), ch.clone()))
+                .collect();
+            return Ok(out);
+        }
+        let channels = channels.unwrap();
         let mut out = Vec::with_capacity(channels.len());
         let mut misses: Vec<String> = Vec::new();
         {
@@ -505,6 +531,54 @@ impl ExtensionFs {
                 }
             }
         }
+        // Prune caches against the authoritative chain list. Without
+        // this, a prior write that briefly populated `size_cache` /
+        // `read_cache` (e.g. from a getattr-with-size memo during a
+        // Finder drag that ultimately aborted on an xattr EPERM)
+        // lingers in memory; subsequent `getattr(name)` short-
+        // circuits on the cached size, Finder sees "destination
+        // exists", `readdir` doesn't surface the name (not in chain
+        // list), and the user is stuck in the "already-exists-but-
+        // invisible" ghost until they explicitly unlink. We only
+        // prune when the chain list is authoritative — i.e. when
+        // `blobs.list` succeeded. On the fallback path above we
+        // trust the cache instead.
+        //
+        // A name stays alive if (a) it's currently on chain, or
+        // (b) a pending write is buffering it. (b) covers the
+        // narrow window between `create` and the bg-flush insert
+        // into `channel_to_filename`.
+        let chain_channels: std::collections::HashSet<&str> =
+            channels.iter().map(|s| s.as_str()).collect();
+        let pending_names: std::collections::HashSet<String> = self
+            .pending_writes
+            .read()
+            .unwrap()
+            .keys()
+            .filter(|k| !k.contains('/'))
+            .cloned()
+            .collect();
+        let visible_names: std::collections::HashSet<&str> = out
+            .iter()
+            .map(|(n, _)| n.as_str())
+            .chain(pending_names.iter().map(|s| s.as_str()))
+            .collect();
+        self.channel_to_filename
+            .write()
+            .unwrap()
+            .retain(|ch, _| chain_channels.contains(ch.as_str()));
+        self.size_cache
+            .write()
+            .unwrap()
+            .retain(|name, _| visible_names.contains(name.as_str()));
+        self.read_cache
+            .write()
+            .unwrap()
+            .retain(|name, _| visible_names.contains(name.as_str()));
+        self.times_cache
+            .write()
+            .unwrap()
+            .retain(|name, _| visible_names.contains(name.as_str()));
         Ok(out)
     }
 
@@ -3719,6 +3793,182 @@ mod tests {
                 .values()
                 .any(|n| n == "gone.txt"),
             "unlink must drop the cache entry so a later read-by-filename doesn't resolve a deleted blob"
+        );
+    }
+
+    #[test]
+    fn readdir_falls_back_to_filename_cache_when_blob_list_fails() {
+        // Regression for the Finder-drag flake: while a write
+        // burst is in flight, the shard's exploratory `dir_entries`
+        // intermittently returns empty pars and our `blobs.list`
+        // bubbles that as `BlobError`. If `list_own_entries`
+        // propagates the error, readdir returns EIO and Finder
+        // aborts the whole copy. The fix: fall through to the
+        // warm filename cache so readdir stays authoritative on
+        // whatever the daemon knows locally.
+        use crate::blob_store::{BlobError, BlobResult, BlobStore, InMemoryBlobStore};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct ListFlaking {
+            inner: InMemoryBlobStore,
+            fail_list: AtomicBool,
+        }
+        impl BlobStore for ListFlaking {
+            fn put(&self, prefix: &str, ch: &str, b: &[u8]) -> BlobResult<()> {
+                self.inner.put(prefix, ch, b)
+            }
+            fn get(&self, prefix: &str, ch: &str) -> BlobResult<Option<Vec<u8>>> {
+                self.inner.get(prefix, ch)
+            }
+            fn list(&self, prefix: &str) -> BlobResult<Vec<String>> {
+                if self.fail_list.load(Ordering::SeqCst) {
+                    Err(BlobError::Backend("simulated shard NoReply".to_string()))
+                } else {
+                    self.inner.list(prefix)
+                }
+            }
+            fn delete(&self, prefix: &str, ch: &str) -> BlobResult<()> {
+                self.inner.delete(prefix, ch)
+            }
+            fn known_prefixes(&self) -> BlobResult<Vec<String>> {
+                self.inner.known_prefixes()
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let identity = Arc::new(Identity::load_or_create(tmp.path()).unwrap());
+        let flaking = Arc::new(ListFlaking {
+            inner: InMemoryBlobStore::new(),
+            fail_list: AtomicBool::new(false),
+        });
+        let keystore = Arc::new(Keystore::open(tmp.path()).unwrap());
+        let fs = ExtensionFs::new(
+            Arc::clone(&identity),
+            vec![],
+            ExtensionFsConfig::default(),
+            Arc::clone(&flaking) as Arc<dyn BlobStore>,
+            keystore,
+        );
+        std::mem::forget(tmp);
+
+        // Write a file through the normal path so the filename
+        // cache gets warmed.
+        let own = fs.own_pubkey().to_string();
+        let p = format!("/{own}/flaky.txt");
+        let path = Path::new(&p);
+        let fh = fs.create(path, 0o644, 0).unwrap();
+        fs.write(path, 0, b"content", fh).unwrap();
+        fs.release(path, fh).unwrap();
+        fs.drain_pending_flushes();
+
+        // Now simulate the write-burst flake: blobs.list errors.
+        flaking.fail_list.store(true, Ordering::SeqCst);
+
+        // readdir must NOT return EIO — it must return whatever
+        // the cache knows, which is this one file.
+        let entries = fs.readdir(Path::new(&format!("/{own}"))).unwrap();
+        let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert!(
+            names.contains(&"flaky.txt"),
+            "readdir during blobs.list failure must still surface cached entries; got {names:?}"
+        );
+    }
+
+    #[test]
+    fn list_own_entries_prunes_stale_caches_when_chain_list_succeeds() {
+        // Regression for the "invisible but already-exists" ghost.
+        // A stale `size_cache` / `read_cache` / `channel_to_filename`
+        // entry survives across a failed drag; subsequent
+        // `getattr(name)` short-circuits on the cached size and
+        // reports "exists" to Finder even though readdir (which
+        // consults the chain) doesn't surface it. The ghost sticks
+        // until the user explicitly deletes it. Fix: list_own_entries
+        // prunes caches against the chain list whenever the chain
+        // list is authoritative (i.e. `blobs.list` succeeds).
+        let fs = make_fs(vec![]);
+        let own = fs.own_pubkey().to_string();
+
+        // Poison every cache with a stale entry for a name the
+        // chain has never seen.
+        fs.size_cache
+            .write()
+            .unwrap()
+            .insert("ghost.txt".to_string(), 1234);
+        fs.read_cache
+            .write()
+            .unwrap()
+            .insert("ghost.txt".to_string(), vec![0u8; 1234]);
+        fs.times_cache.write().unwrap().insert(
+            "ghost.txt".to_string(),
+            (SystemTime::now(), SystemTime::now(), SystemTime::now()),
+        );
+        fs.channel_to_filename.write().unwrap().insert(
+            "deadbeef_stale_channel".to_string(),
+            "ghost.txt".to_string(),
+        );
+
+        // Run readdir, which goes through list_own_entries. With
+        // a working InMemoryBlobStore, `blobs.list` succeeds with
+        // zero channels — the chain is authoritative-and-empty.
+        let entries = fs.readdir(Path::new(&format!("/{own}"))).unwrap();
+        let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert!(
+            !names.contains(&"ghost.txt"),
+            "readdir must not surface ghost.txt — the chain doesn't have it"
+        );
+
+        // The point: getattr on the ghost name now goes to cold
+        // path (caches pruned) and returns NotFound — so Finder
+        // won't see "already exists" on the next drag.
+        assert!(
+            !fs.size_cache.read().unwrap().contains_key("ghost.txt"),
+            "stale size_cache entry must be evicted by readdir"
+        );
+        assert!(
+            !fs.read_cache.read().unwrap().contains_key("ghost.txt"),
+            "stale read_cache entry must be evicted by readdir"
+        );
+        assert!(
+            !fs.times_cache.read().unwrap().contains_key("ghost.txt"),
+            "stale times_cache entry must be evicted by readdir"
+        );
+        assert!(
+            !fs.channel_to_filename
+                .read()
+                .unwrap()
+                .contains_key("deadbeef_stale_channel"),
+            "stale channel_to_filename entry must be evicted by readdir"
+        );
+    }
+
+    #[test]
+    fn list_own_entries_does_not_prune_pending_writes() {
+        // The pruning logic has to preserve caches for files that
+        // are currently buffered in `pending_writes` — the chain
+        // hasn't seen them yet but they're legitimately in flight.
+        // Without this exception, the first getattr during a drag
+        // would wipe the pending size memo mid-drag.
+        let fs = make_fs(vec![]);
+        let own = fs.own_pubkey().to_string();
+
+        // Drop a file through the normal path and DON'T drain — bg
+        // flush may or may not have landed by the time readdir
+        // runs. Either way, the pending_writes entry stays.
+        let p = format!("/{own}/mid-flight.txt");
+        let path = Path::new(&p);
+        let fh = fs.create(path, 0o644, 0).unwrap();
+        fs.write(path, 0, b"in flight", fh).unwrap();
+        fs.release(path, fh).unwrap();
+        // Do NOT drain — simulate the window where release returned
+        // but bg flush hasn't finished.
+
+        let _ = fs.readdir(Path::new(&format!("/{own}"))).unwrap();
+
+        // The write populated size_cache via the write path. The
+        // pending_writes entry is still live. Prune must respect it.
+        assert!(
+            fs.size_cache.read().unwrap().contains_key("mid-flight.txt"),
+            "size_cache for a pending write must survive readdir pruning"
         );
     }
 
