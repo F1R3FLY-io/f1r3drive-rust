@@ -6,7 +6,7 @@
 //! The fixture uses `InMemoryBlobStore` + no `--chain-factory`, so
 //! these tests don't need a running shard and don't talk to a node
 //! for content ops. Shard-side flows are already covered by
-//! `e2e_paid_transfer.rs`.
+//! `e2e_tokenized_transfer.rs`.
 //!
 //! All tests `#[ignore]`-gated because they still need the node
 //! reachable (the daemon's startup pokes it for status). Bring up
@@ -44,7 +44,7 @@ fn root_readdir_shows_the_owners_pubkey_folder() {
 
 #[test]
 #[ignore = "needs a running f1r3node for daemon startup"]
-fn own_folder_contains_tokens_and_paid_transfer() {
+fn own_folder_contains_tokens_and_tokenized_transfer() {
     skip_if_no_node!();
     let fx = common::DaemonFixture::spawn_extension();
     skip_if_tcc_blocked!(&fx);
@@ -142,7 +142,7 @@ fn rmdir_on_own_folder_is_denied() {
 
 #[test]
 #[ignore = "needs a running f1r3node for daemon startup"]
-fn drop_into_paid_transfer_mints_listing_visible_at_root() {
+fn drop_into_tokenized_transfer_mints_listing_visible_at_root() {
     skip_if_no_node!();
     let fx = common::DaemonFixture::spawn_extension();
     skip_if_tcc_blocked!(&fx);

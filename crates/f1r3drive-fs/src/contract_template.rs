@@ -32,7 +32,7 @@ pub enum ListingSpec {
     /// `<N>REV-<rest>` — Alice is listing a file for N atomic REV
     /// units, with `<rest>` as the on-sale filename exposed to
     /// buyers.
-    PaidTransfer { price: u64, filename: String },
+    TokenizedTransfer { price: u64, filename: String },
 }
 
 /// A client-side contract-folder template. The trait is small on
@@ -51,10 +51,10 @@ pub trait ContractTemplate: Send + Sync {
 }
 
 /// The one v1 template. The surface is a filename like
-/// `10REV-notes.txt` → `ListingSpec::PaidTransfer { price: 10, filename: "notes.txt" }`.
-pub struct PaidTransferTemplate;
+/// `10REV-notes.txt` → `ListingSpec::TokenizedTransfer { price: 10, filename: "notes.txt" }`.
+pub struct TokenizedTransferTemplate;
 
-impl ContractTemplate for PaidTransferTemplate {
+impl ContractTemplate for TokenizedTransferTemplate {
     fn name(&self) -> &'static str {
         "Tokenized Transfer"
     }
@@ -69,7 +69,7 @@ impl ContractTemplate for PaidTransferTemplate {
             return None;
         }
         let price: u64 = n_str.parse().ok()?;
-        Some(ListingSpec::PaidTransfer {
+        Some(ListingSpec::TokenizedTransfer {
             price,
             filename: rest.to_string(),
         })
@@ -87,7 +87,7 @@ pub struct ContractRegistry {
 impl Default for ContractRegistry {
     fn default() -> Self {
         Self {
-            templates: vec![Box::new(PaidTransferTemplate)],
+            templates: vec![Box::new(TokenizedTransferTemplate)],
         }
     }
 }
@@ -144,11 +144,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn paid_transfer_parses_basic_shape() {
-        let t = PaidTransferTemplate;
+    fn tokenized_transfer_parses_basic_shape() {
+        let t = TokenizedTransferTemplate;
         assert_eq!(
             t.parse("10REV-notes.txt"),
-            Some(ListingSpec::PaidTransfer {
+            Some(ListingSpec::TokenizedTransfer {
                 price: 10,
                 filename: "notes.txt".into(),
             })
@@ -156,12 +156,12 @@ mod tests {
     }
 
     #[test]
-    fn paid_transfer_accepts_filenames_with_dashes() {
-        let t = PaidTransferTemplate;
+    fn tokenized_transfer_accepts_filenames_with_dashes() {
+        let t = TokenizedTransferTemplate;
         // Only the first `-` separates price from filename.
         assert_eq!(
             t.parse("5REV-my-notes-2.txt"),
-            Some(ListingSpec::PaidTransfer {
+            Some(ListingSpec::TokenizedTransfer {
                 price: 5,
                 filename: "my-notes-2.txt".into(),
             })
@@ -169,31 +169,31 @@ mod tests {
     }
 
     #[test]
-    fn paid_transfer_requires_rev_suffix() {
-        let t = PaidTransferTemplate;
+    fn tokenized_transfer_requires_rev_suffix() {
+        let t = TokenizedTransferTemplate;
         assert_eq!(t.parse("10USD-notes.txt"), None);
     }
 
     #[test]
-    fn paid_transfer_requires_nonempty_filename() {
-        let t = PaidTransferTemplate;
+    fn tokenized_transfer_requires_nonempty_filename() {
+        let t = TokenizedTransferTemplate;
         assert_eq!(t.parse("10REV-"), None);
     }
 
     #[test]
-    fn paid_transfer_rejects_missing_dash() {
-        let t = PaidTransferTemplate;
+    fn tokenized_transfer_rejects_missing_dash() {
+        let t = TokenizedTransferTemplate;
         assert_eq!(t.parse("10REVnotes.txt"), None);
     }
 
     #[test]
-    fn paid_transfer_rejects_non_numeric_price() {
-        let t = PaidTransferTemplate;
+    fn tokenized_transfer_rejects_non_numeric_price() {
+        let t = TokenizedTransferTemplate;
         assert_eq!(t.parse("tenREV-notes.txt"), None);
     }
 
     #[test]
-    fn registry_default_has_paid_transfer() {
+    fn registry_default_has_tokenized_transfer() {
         let r = ContractRegistry::new();
         assert!(r.find("Tokenized Transfer").is_some());
         let names: Vec<&str> = r.names().collect();

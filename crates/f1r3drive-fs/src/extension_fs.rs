@@ -133,9 +133,9 @@ pub struct ExtensionFs {
     /// the mount root until it's `rmdir`'d by the owner (slice 8+).
     listings: Arc<ListingStore>,
     /// On-chain factory client. When `Some`, drop-into-Paid-transfer
-    /// routes through `paid_transfer_mint`, `rmdir /<listing>/`
-    /// routes through `paid_transfer_rmdir`, and token-drop renames
-    /// into a uuid-listing route through `paid_transfer_purchase`.
+    /// routes through `tokenized_transfer_mint`, `rmdir /<listing>/`
+    /// routes through `tokenized_transfer_rmdir`, and token-drop renames
+    /// into a uuid-listing route through `tokenized_transfer_purchase`.
     /// When `None`, mint stores the SELF envelope locally under the
     /// owner's prefix (slice-8 behavior) and rmdir is purely local.
     factory: Option<Arc<FactoryClient>>,
@@ -773,7 +773,7 @@ impl ExtensionFs {
     /// paths depending on whether a `FactoryClient` is attached:
     ///
     /// - **With factory** (`--chain-factory`): encrypt the plaintext
-    ///   under a fresh `K_listing`, deploy `paid_transfer_mint`, pull
+    ///   under a fresh `K_listing`, deploy `tokenized_transfer_mint`, pull
     ///   the factory URI back, record a `Listing` with
     ///   `listing_uri = Some(uri)`. No BlobStore involvement — the
     ///   factory holds the ciphertext + K on-chain.
@@ -795,7 +795,7 @@ impl ExtensionFs {
             .parse(name)
             .ok_or(FtFsError::InvalidArgument)?;
         let (price, plaintext_filename) = match &spec {
-            crate::contract_template::ListingSpec::PaidTransfer { price, filename } => {
+            crate::contract_template::ListingSpec::TokenizedTransfer { price, filename } => {
                 (*price, filename.clone())
             }
         };
@@ -914,7 +914,7 @@ impl ExtensionFs {
             FtFsError::NotSupported
         })?;
         let price = match &listing.spec {
-            crate::contract_template::ListingSpec::PaidTransfer { price, .. } => *price,
+            crate::contract_template::ListingSpec::TokenizedTransfer { price, .. } => *price,
         };
 
         // Reject drops where the single dragged bill doesn't cover
@@ -2277,7 +2277,7 @@ impl Filesystem for ExtensionFs {
         // Token drops onto a listing — `rename /<me>/.tokens/<bill>
         // → /<listing>/<x>` — are the ADR-0002 purchase path. If a
         // FactoryClient is attached + the listing has a URI, invoke
-        // `paid_transfer_purchase` on the factory, then locally
+        // `tokenized_transfer_purchase` on the factory, then locally
         // re-wrap the released blob as a RECV under the buyer's
         // prefix so it shows up in the buyer's folder on next
         // readdir. The REV transfer runs inside the factory as part
@@ -2552,7 +2552,7 @@ mod tests {
     }
 
     #[test]
-    fn own_folder_readdir_has_tokens_and_paid_transfer() {
+    fn own_folder_readdir_has_tokens_and_tokenized_transfer() {
         let fs = make_fs(vec![]);
         let own = fs.own_pubkey().to_string();
         let entries = fs.readdir(Path::new(&format!("/{own}"))).unwrap();
@@ -2820,7 +2820,7 @@ mod tests {
     }
 
     #[test]
-    fn drop_into_paid_transfer_mints_listing_at_root() {
+    fn drop_into_tokenized_transfer_mints_listing_at_root() {
         let fs = make_fs(vec![]);
         let own = fs.own_pubkey().to_string();
         let p = format!("/{own}/{TOKENIZED_TRANSFER_DIR}/10REV-notes.txt");
@@ -2853,7 +2853,7 @@ mod tests {
         assert_eq!(listing.template_name, "Tokenized Transfer");
         assert_eq!(
             listing.spec,
-            ListingSpec::PaidTransfer {
+            ListingSpec::TokenizedTransfer {
                 price: 10,
                 filename: "notes.txt".into(),
             }
@@ -2909,7 +2909,7 @@ mod tests {
     }
 
     #[test]
-    fn paid_transfer_folder_readdir_still_empty() {
+    fn tokenized_transfer_folder_readdir_still_empty() {
         // Drops happen at create+write+release; readdir on the
         // template subfolder itself remains empty (there's no
         // persistent files there — the mint goes straight to a uuid).
@@ -3289,7 +3289,7 @@ mod tests {
         assert_eq!(listing.template_name, "Tokenized Transfer");
         assert_eq!(
             listing.spec,
-            ListingSpec::PaidTransfer {
+            ListingSpec::TokenizedTransfer {
                 price: 42,
                 filename: "report.pdf".into(),
             }
@@ -3344,7 +3344,7 @@ mod tests {
         assert_eq!(listing.owner_pubkey_hex, own_a);
         assert_eq!(
             listing.spec,
-            ListingSpec::PaidTransfer {
+            ListingSpec::TokenizedTransfer {
                 price: 13,
                 filename: "brochure.pdf".into(),
             }
@@ -3701,7 +3701,7 @@ mod tests {
         let listing = fs2.listings.get(&id).unwrap();
         assert_eq!(
             listing.spec,
-            ListingSpec::PaidTransfer {
+            ListingSpec::TokenizedTransfer {
                 price: 4,
                 filename: "across-restart.txt".into(),
             }

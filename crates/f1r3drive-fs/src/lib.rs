@@ -34,7 +34,7 @@ pub use chain_blob_store::ChainBlobStore;
 pub use config::FsConfig;
 pub use contract_template::{
     is_listing_id, mint_listing_id, ContractRegistry, ContractTemplate, ListingSpec,
-    PaidTransferTemplate,
+    TokenizedTransferTemplate,
 };
 pub use extension_fs::{
     ExtPath, ExtensionFs, ExtensionFsConfig, LISTINGS_MANIFEST_CHANNEL, LISTING_INFO_FILE,

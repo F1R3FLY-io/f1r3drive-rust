@@ -295,7 +295,7 @@ cargo nextest run --locked --workspace --lib
 
 # Shard-side integration suites (bring up
 # `../f1r3node-rust/docker/standalone.yml` first, then):
-cargo test -p f1r3drive --test e2e_paid_transfer    -- --ignored
+cargo test -p f1r3drive --test e2e_tokenized_transfer    -- --ignored
 cargo test -p f1r3drive --test e2e_extension_mount  -- --ignored
 cargo test -p f1r3drive --test e2e_balance          -- --ignored
 cargo test -p f1r3drive --test e2e_mount            -- --ignored

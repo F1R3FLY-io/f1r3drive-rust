@@ -1,16 +1,16 @@
 //! On-chain Paid-transfer factory client.
 //!
-//! Composes `f1r3drive-client` + `f1r3drive-rho::paid_transfer_*` so
+//! Composes `f1r3drive-client` + `f1r3drive-rho::tokenized_transfer_*` so
 //! `ExtensionFs` can issue mint / rmdir / purchase deploys from
 //! inside FUSE callbacks. Mirrors the sign + propose +
 //! get_data_at_name pattern proven out by the slice-16 e2e tests:
 //!
-//! - **mint**: sign + propose a `paid_transfer_mint`, pull the
-//!   factory URI off `@"paid_transfer:mint-reply:<nonce>"`.
-//! - **rmdir**: sign + propose a `paid_transfer_rmdir`, pull the
-//!   factory reply off `@"paid_transfer:rmdir-reply:<nonce>"`,
+//! - **mint**: sign + propose a `tokenized_transfer_mint`, pull the
+//!   factory URI off `@"tokenized_transfer:mint-reply:<nonce>"`.
+//! - **rmdir**: sign + propose a `tokenized_transfer_rmdir`, pull the
+//!   factory reply off `@"tokenized_transfer:rmdir-reply:<nonce>"`,
 //!   decode as `[true]` or `[false, FSERR_PERM, ...]`.
-//! - **purchase**: sign + propose a `paid_transfer_purchase`, pull
+//! - **purchase**: sign + propose a `tokenized_transfer_purchase`, pull
 //!   `[true, encryptedBlob, kListing]` off the deploy's reply
 //!   channel.
 //!
@@ -34,9 +34,10 @@ use tracing::warn;
 
 use f1r3drive_client::{ClientError, DeployToSign, KeyPair, NodeClient};
 use f1r3drive_rho::{
-    decode_mint_reply, decode_purchase_reply, decode_reply, decode_rmdir_reply, paid_transfer_mint,
-    paid_transfer_rmdir, PaidTransferError, PurchasePayload, PAID_TRANSFER_MINT_REPLY_PREFIX,
-    PAID_TRANSFER_REPLY_PREFIX, PAID_TRANSFER_RMDIR_REPLY_PREFIX,
+    decode_mint_reply, decode_purchase_reply, decode_reply, decode_rmdir_reply,
+    tokenized_transfer_mint, tokenized_transfer_rmdir, PurchasePayload, TokenizedTransferError,
+    TOKENIZED_TRANSFER_MINT_REPLY_PREFIX, TOKENIZED_TRANSFER_REPLY_PREFIX,
+    TOKENIZED_TRANSFER_RMDIR_REPLY_PREFIX,
 };
 
 /// On-chain factory operations issued from inside FUSE callbacks.
@@ -73,7 +74,7 @@ pub enum FactoryError {
     #[error("reply channel empty after propose — deploy may not have executed")]
     EmptyReply,
     #[error("agent: {0}")]
-    Agent(PaidTransferError),
+    Agent(TokenizedTransferError),
     #[error("decode: {0:?}")]
     Decode(f1r3drive_rho::DecodeError),
 }
@@ -101,7 +102,7 @@ impl FactoryClient {
     /// k_listing)`. The caller must have already chunk-uploaded the
     /// ciphertext to the Fs-agent bundle at `(blob_prefix, blob_channel)`
     /// before invoking this — the factory contract stores just the
-    /// locator, not the bytes (see `paid_transfer_mint` for why).
+    /// locator, not the bytes (see `tokenized_transfer_mint` for why).
     pub fn mint_listing(
         &self,
         owner_rev: &str,
@@ -111,7 +112,7 @@ impl FactoryClient {
         k_listing: &[u8],
     ) -> FactoryResult<MintedListing> {
         let nonce = fresh_nonce();
-        let snippet = paid_transfer_mint(
+        let snippet = tokenized_transfer_mint(
             owner_rev,
             price,
             blob_prefix,
@@ -119,7 +120,7 @@ impl FactoryClient {
             k_listing,
             &nonce,
         );
-        let channel = format!("{PAID_TRANSFER_MINT_REPLY_PREFIX}{nonce}");
+        let channel = format!("{TOKENIZED_TRANSFER_MINT_REPLY_PREFIX}{nonce}");
         let reply = self.sign_propose_fetch(snippet.term(), &channel)?;
         let payload = decode_mint_reply(reply).map_err(FactoryError::Agent)?;
         Ok(MintedListing {
@@ -133,8 +134,8 @@ impl FactoryClient {
     /// captured at mint; non-owner callers receive `FSERR_PERM`.
     pub fn rmdir_listing(&self, listing_uri: &str) -> FactoryResult<()> {
         let nonce = fresh_nonce();
-        let snippet = paid_transfer_rmdir(listing_uri, &nonce);
-        let channel = format!("{PAID_TRANSFER_RMDIR_REPLY_PREFIX}{nonce}");
+        let snippet = tokenized_transfer_rmdir(listing_uri, &nonce);
+        let channel = format!("{TOKENIZED_TRANSFER_RMDIR_REPLY_PREFIX}{nonce}");
         let reply = self.sign_propose_fetch(snippet.term(), &channel)?;
         decode_rmdir_reply(reply).map_err(FactoryError::Agent)
     }
@@ -146,7 +147,7 @@ impl FactoryClient {
     ///
     /// 1. Looks up SystemVault + the factory URI.
     /// 2. Resolves the buyer's authKey in the deploy's OWN scope
-    ///    (see `feedback_paid_transfer_authkey_ocap` for why
+    ///    (see `feedback_tokenized_transfer_authkey_ocap` for why
     ///    forwarding fails).
     /// 3. Transfers `price` REV from the buyer's vault to
     ///    `escrow_address` (the factory-owned escrow vault).
@@ -170,7 +171,7 @@ impl FactoryClient {
         price: u64,
     ) -> FactoryResult<PurchasePayload> {
         let nonce = fresh_nonce();
-        let channel = format!("{PAID_TRANSFER_REPLY_PREFIX}{nonce}");
+        let channel = format!("{TOKENIZED_TRANSFER_REPLY_PREFIX}{nonce}");
         // Hoist the shared snippet's shape here, rewired so the
         // factory's reply fans out to BOTH the deploy's `*return`
         // (exploratory callers) AND a per-nonce string channel

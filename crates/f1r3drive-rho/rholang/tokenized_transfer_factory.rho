@@ -1,4 +1,4 @@
-// paid_transfer_factory.rho — the on-chain contract behind ADR-0002
+// tokenized_transfer_factory.rho — the on-chain contract behind ADR-0002
 // Paid-transfer listings.
 //
 // A single factory instance is deployed per listing. The factory
@@ -254,7 +254,7 @@ in {
                   // from `args` because `rho:system:deployerId`
                   // inside a stored contract body resolves to the
                   // factory-publisher's deployer, not the current
-                  // invoker's. The paid_transfer_rmdir client
+                  // invoker's. The tokenized_transfer_rmdir client
                   // snippet captures `*deployerId` in the
                   // caller's own deploy context and forwards it.
                   for (@(_, ownerDeployerId, _, _, _, _) <<- listingState) {

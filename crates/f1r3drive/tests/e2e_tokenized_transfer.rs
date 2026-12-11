@@ -4,13 +4,13 @@
 //! still passes cleanly:
 //!
 //! 1. `mint_returns_a_listing_uri` — Alice deploys the factory via
-//!    `paid_transfer_mint`; the deploy result decodes as a `GUri`
+//!    `tokenized_transfer_mint`; the deploy result decodes as a `GUri`
 //!    both from exploratory `post_block_data` and from the signed
 //!    deploy's mint-reply observation channel.
 //! 2. `mint_reply_has_the_tagged_shape` — defensive guard against
 //!    the Rholang factory drifting away from the `[true, uri]`
 //!    reply contract.
-//! 3. `complete_paid_transfer_flow_decrypts_the_sold_file` — the
+//! 3. `complete_tokenized_transfer_flow_decrypts_the_sold_file` — the
 //!    end-to-end capstone. SELF-wrap → sign+deploy mint+purchase →
 //!    read factory reply off the reply channel → decrypt back to
 //!    plaintext.
@@ -32,7 +32,7 @@
 //! ```sh
 //! cd ../f1r3node-rust/docker && docker compose -f standalone.yml up -d
 //! # ... wait for /api/ready on :40403 ...
-//! cargo test -p f1r3drive --test e2e_paid_transfer -- --ignored
+//! cargo test -p f1r3drive --test e2e_tokenized_transfer -- --ignored
 //! ```
 
 mod common;
@@ -40,9 +40,9 @@ mod common;
 use f1r3drive_client::{DeployToSign, KeyPair, NodeClient};
 use f1r3drive_crypto::{envelope, generate_key};
 use f1r3drive_rho::{
-    decode_mint_reply, decode_reply, decode_rmdir_reply, paid_transfer_mint, paid_transfer_rmdir,
-    transfer_snippet, FsReply, MintReplyPayload, PaidTransferError,
-    PAID_TRANSFER_MINT_REPLY_PREFIX, PAID_TRANSFER_RMDIR_REPLY_PREFIX,
+    decode_mint_reply, decode_reply, decode_rmdir_reply, tokenized_transfer_mint,
+    tokenized_transfer_rmdir, transfer_snippet, FsReply, MintReplyPayload, TokenizedTransferError,
+    TOKENIZED_TRANSFER_MINT_REPLY_PREFIX, TOKENIZED_TRANSFER_RMDIR_REPLY_PREFIX,
 };
 use f1r3drive_wallet::RevAddress;
 
@@ -141,7 +141,7 @@ fn fresh_nonce() -> String {
 }
 
 /// Sign + submit a mint, then pull the resulting listing URI off
-/// `@"paid_transfer:mint-reply:<nonce>"` via `get_data_at_name`.
+/// `@"tokenized_transfer:mint-reply:<nonce>"` via `get_data_at_name`.
 /// Returns the URI as it came back from the shard. Panics on any
 /// RPC error or missing reply — the tests want a hard failure, not
 /// a silent skip.
@@ -151,7 +151,7 @@ async fn mint_and_get_payload(
     owner_rev: &str,
 ) -> MintReplyPayload {
     let nonce = fresh_nonce();
-    let mint = paid_transfer_mint(
+    let mint = tokenized_transfer_mint(
         owner_rev,
         1,
         "alice-prefix",
@@ -163,7 +163,7 @@ async fn mint_and_get_payload(
         .await
         .expect("signed mint deploy")
         .expect("propose must return a block hash");
-    let channel = format!("{PAID_TRANSFER_MINT_REPLY_PREFIX}{nonce}");
+    let channel = format!("{TOKENIZED_TRANSFER_MINT_REPLY_PREFIX}{nonce}");
     let pars = client
         .get_data_at_name(
             NodeClient::string_channel_name(&channel),
@@ -181,19 +181,19 @@ async fn mint_and_get_payload(
 }
 
 /// Sign + submit an rmdir deploy, then pull the factory's reply off
-/// `@"paid_transfer:rmdir-reply:<nonce>"`.
+/// `@"tokenized_transfer:rmdir-reply:<nonce>"`.
 async fn rmdir_and_get_reply(
     client: &mut NodeClient,
     signer: &KeyPair,
     listing_uri: &str,
-) -> Result<(), PaidTransferError> {
+) -> Result<(), TokenizedTransferError> {
     let nonce = fresh_nonce();
-    let rmdir = paid_transfer_rmdir(listing_uri, &nonce);
+    let rmdir = tokenized_transfer_rmdir(listing_uri, &nonce);
     let block_hash = submit_signed(client, signer, rmdir.term())
         .await
         .expect("signed rmdir deploy")
         .expect("propose must return a block hash");
-    let channel = format!("{PAID_TRANSFER_RMDIR_REPLY_PREFIX}{nonce}");
+    let channel = format!("{TOKENIZED_TRANSFER_RMDIR_REPLY_PREFIX}{nonce}");
     let pars = client
         .get_data_at_name(
             NodeClient::string_channel_name(&channel),
@@ -235,7 +235,7 @@ async fn mint_returns_a_listing_uri() {
     let k_listing = [0x11u8; 32];
 
     let nonce = fresh_nonce();
-    let mint = paid_transfer_mint(
+    let mint = tokenized_transfer_mint(
         ALICE_REV_ADDRESS,
         1_000,
         blob_prefix,
@@ -280,7 +280,7 @@ async fn mint_returns_a_listing_uri() {
 #[tokio::test]
 #[serial_test::serial]
 #[ignore = "needs a running f1r3node on the configured endpoint"]
-async fn complete_paid_transfer_flow_decrypts_the_sold_file() {
+async fn complete_tokenized_transfer_flow_decrypts_the_sold_file() {
     // ADR-0002 capstone: Alice SELF-wraps a file, mints a factory
     // on-chain, then (as her own buyer, collapsing identity to
     // stay within one funded genesis vault) runs the full
@@ -349,13 +349,13 @@ async fn complete_paid_transfer_flow_decrypts_the_sold_file() {
     .await
     .expect("spawn_blocking join");
 
-    // Step 1b: Alice signs + submits the real `paid_transfer_mint`
+    // Step 1b: Alice signs + submits the real `tokenized_transfer_mint`
     // with the locator. Reply yields `(listing_uri, escrow_address)`
     // — both anchored on-chain, both needed for the purchase that
     // follows.
     let mint_nonce = fresh_nonce();
     let price: u64 = 1_000;
-    let mint = paid_transfer_mint(
+    let mint = tokenized_transfer_mint(
         ALICE_REV_ADDRESS,
         price,
         &alice_prefix,
@@ -367,7 +367,7 @@ async fn complete_paid_transfer_flow_decrypts_the_sold_file() {
         .await
         .expect("signed mint deploy")
         .expect("propose must return a block hash");
-    let mint_channel = format!("{PAID_TRANSFER_MINT_REPLY_PREFIX}{mint_nonce}");
+    let mint_channel = format!("{TOKENIZED_TRANSFER_MINT_REPLY_PREFIX}{mint_nonce}");
     let mint_pars = client
         .get_data_at_name(
             NodeClient::string_channel_name(&mint_channel),
@@ -385,20 +385,21 @@ async fn complete_paid_transfer_flow_decrypts_the_sold_file() {
     } = decode_mint_reply(mint_reply).expect("mint reply shape (uri, escrow_address)");
 
     // Step 2: Alice (= buyer, collapse identity) signs + submits
-    // the real `paid_transfer_purchase` snippet, which inside the
+    // the real `tokenized_transfer_purchase` snippet, which inside the
     // same deploy:
     //   (a) resolves her authKey (works — in-scope),
     //   (b) transfers `price` REV from her vault to the escrow,
     //   (c) calls `factory.release(buyer_rev)` which checks the
     //       escrow balance has advanced and releases blob + K.
     let purchase_nonce = fresh_nonce();
-    // The real client-side `paid_transfer_purchase` snippet emits
+    // The real client-side `tokenized_transfer_purchase` snippet emits
     // only on `*return`. For a signed deploy we need a persistent
     // channel to pull the reply from — mirror the FactoryClient's
     // wrapper here.
-    use f1r3drive_rho::paid_transfer_purchase;
-    let inner = paid_transfer_purchase(&listing_uri, ALICE_REV_ADDRESS, &escrow_address, price);
-    let purchase_channel = format!("{}{}", "paid_transfer:reply:", purchase_nonce);
+    use f1r3drive_rho::tokenized_transfer_purchase;
+    let inner =
+        tokenized_transfer_purchase(&listing_uri, ALICE_REV_ADDRESS, &escrow_address, price);
+    let purchase_channel = format!("{}{}", "tokenized_transfer:reply:", purchase_nonce);
     // Hoist the snippet shape, redirecting `return!` to also fan
     // out on the string observation channel.
     let purchase_term = inner.term().replace(
@@ -529,7 +530,7 @@ async fn non_owner_rmdir_reply_is_fserr_perm() {
     // `args` parameter because `rho:system:deployerId` evaluated
     // inside a stored contract body resolves to the
     // contract-publisher's identity, not the current invoker's —
-    // the paid_transfer_rmdir client snippet handles that
+    // the tokenized_transfer_rmdir client snippet handles that
     // forwarding in the caller's own deploy context.
     skip_if_no_node_async!();
 
@@ -558,7 +559,7 @@ async fn non_owner_rmdir_reply_is_fserr_perm() {
 
     match rmdir_and_get_reply(&mut client, &bob, &uri).await {
         Ok(()) => panic!("non-owner rmdir must be denied, not succeed"),
-        Err(PaidTransferError::Agent(e)) => assert_eq!(
+        Err(TokenizedTransferError::Agent(e)) => assert_eq!(
             e.code, "FSERR_PERM",
             "expected FSERR_PERM, got {}: {}",
             e.code, e.message,
@@ -584,7 +585,7 @@ async fn mint_reply_has_the_tagged_shape() {
         .await
         .expect("connect to node");
 
-    let mint = paid_transfer_mint(
+    let mint = tokenized_transfer_mint(
         ALICE_REV_ADDRESS,
         1,
         "prefix",
