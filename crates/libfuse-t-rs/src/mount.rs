@@ -25,7 +25,7 @@ use crate::trampolines::{
 };
 
 /// Options passed to [`mount`] / [`spawn_mount`].
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct MountOptions {
     /// String name used in `mount` output (`-o fsname=…`).
     pub fs_name: Option<String>,
@@ -36,6 +36,30 @@ pub struct MountOptions {
     /// Any additional `-o <opt>` strings to pass through unchanged. Use
     /// for libfuse options not covered above.
     pub extra: Vec<String>,
+    /// If `false`, the mount is published without xattr trampolines
+    /// (setxattr / getxattr / listxattr / removexattr slots are left
+    /// NULL in `fuse_operations`). libfuse-t then responds `ENOSYS`,
+    /// which macOS's `copyfile(3)` treats as "destination filesystem
+    /// doesn't support xattrs" and silently skips them — the fix for
+    /// Finder's drag failing with EPERM on files carrying any xattr
+    /// (quarantine, TextMate's `com.macromates.*`, etc.). The default
+    /// trait methods on `Filesystem` are a no-op `Ok(())`, so leaving
+    /// them wired returns success at the FUSE layer but EPERM still
+    /// bubbles up from lower in fuse-t's NFS translation — removing
+    /// the slots is what actually changes the client-visible errno.
+    pub xattr_support: bool,
+}
+
+impl Default for MountOptions {
+    fn default() -> Self {
+        Self {
+            fs_name: None,
+            volume_name: None,
+            read_only: false,
+            extra: Vec::new(),
+            xattr_support: true,
+        }
+    }
 }
 
 impl MountOptions {
@@ -65,8 +89,11 @@ impl MountOptions {
 
 /// Build the raw `fuse_operations` table pointing at our trampolines.
 /// All ops the trait exposes are wired; libfuse-t falls back to a
-/// default (`ENOSYS`) for anything not set.
-fn operations() -> fuse_operations {
+/// default (`ENOSYS`) for anything not set. The xattr slots can be
+/// held NULL (via `xattr_support = false` on `MountOptions`) so the
+/// kernel sees ENOSYS and `copyfile(3)` skips xattrs instead of
+/// aborting on EPERM.
+fn operations(xattr_support: bool) -> fuse_operations {
     fuse_operations {
         getattr: Some(op_getattr),
         open: Some(op_open),
@@ -86,10 +113,26 @@ fn operations() -> fuse_operations {
         rename: Some(op_rename),
         truncate: Some(op_truncate),
         chmod: Some(op_chmod),
-        setxattr: Some(op_setxattr),
-        getxattr: Some(op_getxattr),
-        listxattr: Some(op_listxattr),
-        removexattr: Some(op_removexattr),
+        setxattr: if xattr_support {
+            Some(op_setxattr)
+        } else {
+            None
+        },
+        getxattr: if xattr_support {
+            Some(op_getxattr)
+        } else {
+            None
+        },
+        listxattr: if xattr_support {
+            Some(op_listxattr)
+        } else {
+            None
+        },
+        removexattr: if xattr_support {
+            Some(op_removexattr)
+        } else {
+            None
+        },
         flush: Some(op_flush),
         destroy: Some(op_destroy),
         ..fuse_operations::default()
@@ -240,7 +283,7 @@ where
         ));
     }
 
-    let ops_box = Box::new(operations());
+    let ops_box = Box::new(operations(options.xattr_support));
     let fs_ptr = unsafe {
         fuse_new(
             chan,

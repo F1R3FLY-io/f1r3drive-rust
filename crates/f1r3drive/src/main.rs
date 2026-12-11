@@ -699,6 +699,20 @@ where
                 "noapplexattr".to_string(),
                 "nolocalcaches".to_string(),
             ],
+            // Leave the xattr trampolines unregistered so fuse-t
+            // reports ENOSYS to the kernel. macOS `copyfile(3)`
+            // (used by both `cp` and Finder's drag) treats ENOSYS on
+            // setxattr as "destination doesn't support xattrs" and
+            // silently drops them. With the trampolines registered,
+            // something in fuse-t's NFS translation rejects xattr
+            // writes with EPERM *before* reaching our FUSE op —
+            // `noapplexattr` doesn't filter past that layer, and
+            // copyfile treats EPERM as fatal, aborting the whole
+            // drag. Dropping xattrs is fine for the demo: we have
+            // no persistent place to put them anyway, and the
+            // own-folder files round-trip via SELF envelopes that
+            // don't carry extended attributes.
+            xattr_support: false,
         };
 
         libfuse_t_rs::mount(fs, mountpoint, &mount_opts)

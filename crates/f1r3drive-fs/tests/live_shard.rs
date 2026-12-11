@@ -89,6 +89,7 @@ fn live_shard_golden_path() {
         volume_name: Some("f1r3drive-e2e".into()),
         read_only: false,
         extra: Vec::new(),
+        xattr_support: true,
     };
 
     let session = spawn_mount(fs, &mountpoint, &opts).expect("mount");
