@@ -1097,6 +1097,39 @@ impl ExtensionFs {
         // in readdir.
         let old_channel = self.find_own_channel(name).ok();
 
+        // Peek at the entry. If it's dirty but empty, Finder (or
+        // some other client) opened the destination, aborted
+        // before writing bytes (xattr EPERM mid-copyfile, user
+        // canceled drag, etc.), and we'd otherwise persist a
+        // 0-byte envelope on chain — turning the destination into
+        // an "exists but empty" ghost that trips the "already
+        // exists" dialog on the next drag of the same name. Drop
+        // the entry + its caches instead; the next readdir sees
+        // nothing, the next drag is clean.
+        //
+        // Trade-off: a legitimate 0-byte `touch` + close on an
+        // own-folder file is also discarded, but there's no drag-
+        // and-drop path that produces that, and `cp /dev/null`-
+        // style writes produce an explicit `truncate(0)` followed
+        // by a write of 0 bytes (which still marks dirty) — same
+        // behavior.
+        let empty_abort = {
+            let g = self.pending_writes.read().unwrap();
+            g.get(name)
+                .map(|cell| {
+                    let pw = cell.lock().unwrap();
+                    pw.dirty && pw.bytes.is_empty()
+                })
+                .unwrap_or(false)
+        };
+        if empty_abort {
+            self.pending_writes.write().unwrap().remove(name);
+            self.size_cache.write().unwrap().remove(name);
+            self.read_cache.write().unwrap().remove(name);
+            self.times_cache.write().unwrap().remove(name);
+            return Ok(());
+        }
+
         let seal_outcome = {
             let g = self.pending_writes.read().unwrap();
             match g.get(name) {
@@ -3970,6 +4003,58 @@ mod tests {
             fs.size_cache.read().unwrap().contains_key("mid-flight.txt"),
             "size_cache for a pending write must survive readdir pruning"
         );
+    }
+
+    #[test]
+    fn release_with_empty_pending_leaves_no_ghost() {
+        // Simulate Finder's aborted drag: create the destination,
+        // don't write any bytes, release. Without the empty-abort
+        // drop in seal_and_spawn_if_dirty, we'd seal an envelope
+        // over 0 bytes of plaintext, spawn a bg flush, and leave
+        // a "exists but empty" ghost that trips "already exists"
+        // on the next drag. Fix: release detects the empty-dirty
+        // state and drops the pending_writes entry + ancillary
+        // caches instead.
+        let fs = make_fs(vec![]);
+        let own = fs.own_pubkey().to_string();
+        let p = format!("/{own}/ghost.txt");
+        let path = Path::new(&p);
+        let fh = fs.create(path, 0o644, 0).unwrap();
+        // No write() call — Finder bailed before issuing any.
+        fs.release(path, fh).unwrap();
+
+        // No pending_writes entry left behind.
+        assert!(
+            !fs.pending_writes.read().unwrap().contains_key("ghost.txt"),
+            "aborted drag must not leave a pending_writes ghost"
+        );
+        // getattr must say NotFound so the next drag's pre-check
+        // doesn't think the destination exists.
+        assert!(matches!(fs.getattr(path), Err(FtFsError::NotFound),));
+    }
+
+    #[test]
+    fn release_with_written_bytes_still_persists() {
+        // Guard against the empty-abort drop accidentally
+        // discarding legitimate writes. A create + write + release
+        // of even a single byte must still land on chain.
+        let fs = make_fs(vec![]);
+        let own = fs.own_pubkey().to_string();
+        let p = format!("/{own}/kept.txt");
+        let path = Path::new(&p);
+        let fh = fs.create(path, 0o644, 0).unwrap();
+        fs.write(path, 0, b"x", fh).unwrap();
+        fs.release(path, fh).unwrap();
+        fs.drain_pending_flushes();
+
+        // One non-manifest channel on chain.
+        let own = fs.own_pubkey().to_string();
+        let channels = fs.blobs.list(&own).unwrap();
+        let non_manifest: Vec<_> = channels
+            .iter()
+            .filter(|c| c.as_str() != LISTINGS_MANIFEST_CHANNEL)
+            .collect();
+        assert_eq!(non_manifest.len(), 1, "written bytes must still persist");
     }
 
     #[test]
